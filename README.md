@@ -463,6 +463,7 @@ config:
 | `eventsAttempted` | 发起的 POST 总数 |
 | `eventsSent` | 拿到 200/204 的次数 —— **只有它能跟浮岛收到的条数对账** |
 | `eventsFailed` | 连不上 / 超时 / 非 2xx 的次数 |
+| `eventsDeduped` | 被内容去重吞掉的重复事件数（多份实例各订阅一次时才会涨，不计入 `eventsAttempted`） |
 | `lastEventAt` | 最近一次**送达**的时间；浮岛没在听时它会冻住，这是它的用途 |
 | `lastEventAttemptAt` | 最近一次**发起**的时间；心跳还活着就能看出在重试 |
 | `heartbeats` / `heartbeatsSent` / `heartbeatsFailed` | 心跳拍数 / 其中送达 / 其中失败 |
@@ -487,6 +488,47 @@ config:
 
 `dispose` 只有 **client 数为 0** 时才真的拆桥并关端口 —— 桌面宿主按会话/按 agent 卸载实例时，
 不能让第一条卸载把整条桥带走。`test/floatisle-singleton.test.mjs` 用「同进程 attach 两次」覆盖了这四条。
+
+### 单例不等于一份订阅：事件去重与「同一审批一张票」（2026-11-16）
+
+单例只保证「一个 hub」，**不保证「一份订阅」**：一个进程里 4 份 apply 就在 hub 上订阅了 4 次
+`session/event` 和 `approval/request`。不处理会有两个后果：
+
+- 同一 `turn/start` 被 `emit` 4 次 → 浮岛上出现 4 行一样的任务；
+- 同一审批被 4 份实例各拦一次 → 后建的 entry 覆盖 `hub.pending`，先建的那份永远等不到
+  `/decision`，**会话被自己挂死**（比第一版 `Promise.race` 那个 bug 更难查）。
+
+所以：
+
+- `emit()` 按内容去重（`type|sid|token|turn|tool|outcome|brief`，窗口 1.5 秒），窗口内同键只发第一条，
+  其余记 `stats.eventsDeduped` 不发送。心跳不去重（一个 hub 本来就一条）。
+- `approval/request` 里先看 `hub.pending.has(token)`：已有票就直接返回那张票的结论，不再建 entry、
+  不再发第二条 `approval`。多份实例因此拿到同一个结局（`allowed-once` 就都是 `allowed-once`）。
+
+`test/floatisle-fanout.test.mjs` 用「同进程 attach 四份」把这三件事钉住：同一 turn/start 只送出 1 条
+（`eventsDeduped=3`）、同一审批只送 1 条 `approval` + 1 条 `approval/end` 且四份都拿到结局、
+心跳只有一条流。`tools/measure-heartbeat.mjs` 是同一现象的独立实测：
+4 份 attach、真 socket 打 47821、10.5 秒收到 **2 条**心跳（首次 + 一个周期 = 每 10 秒 1 条），
+旧版会是 8 条。
+
+### 重启后一键验收：`tools/postrestart-accept.mjs`（2026-11-16）
+
+改完插件必须重启宿主；`plugin_manager` 回 `applied` 不代表新代码在跑（实测 `set_plugin` 两次
+`applied`、`/status` 一个字段都没变）。重启后跑：
+
+```bash
+node tools/postrestart-accept.mjs            # 五项一次出：version / clients(+分组) / running / degraded / 日志
+node tools/postrestart-accept.mjs --expect-running <sid>
+```
+
+它会打 `degraded`/`logFile` 在不在（判新代码）、`clientList` 全量（`id/since/ws/probe/probeError`
+一个不省）+ 按 `ws`/`probe` 分组（用来给「4 份 apply」定案）、`running` 全文、`degraded` 必须 `null`、
+以及 `floatisle.log` 今天有没有 `client attached` 行（打印原文）。退出码：`0` 通过 / `2` 端口不通 /
+`5` running 空 / `6` clients=0 或 degraded 非空 / `7` 日志缺失或今天没有 attach 行。
+
+**别拿心跳「送达」当验收条件**：浮岛 47821 接收端还没做，`heartbeatsSent` 一定是 0、`eventsFailed`
+会一直涨。验收只看「在尝试、计数在动」（`eventsAttempted`/`heartbeats` 递增），不看 `sent > 0`。
+
 
 `/jump` 仍然只登记不聚焦
 
@@ -527,6 +569,7 @@ ctx.waterfall(scopeTarget(agent, agent), "approval/request", req, () => Promise.
 | 已答再发（同 token） | ✅ 实测 | `{"ok":false,"error":"stale"}` |
 | 空 token | ✅ 实测 | `{"ok":false,"error":"not-pending"}` |
 | attach 抗 getter 抛异常 + 固定路径日志（2026-11-16 修复后复跑） | ✅ 实测 | 真 DSH headless（`E:/dsh-notify-test/profiles/notifytest`，cordis 真实 ctx）：`clients=1`、`running=["session-3cc5c8f2-8ed3-4004-bd44-608967952891"]` 连续 9 次采样（27 秒）都在、第 9 次采样 `pending=["call_a0839ea6205e45f0a3ff4ac4"]`；`task-notify/floatisle.log` 记下真死因 `probeError="scope.id: cannot get property \"scope\" without inject | … | ctx.id: cannot get property \"id\" without inject"`，而 attach 继续成功 |
+| 四份实例同进程：事件去重与同一审批一张票 | ✅ 实测 | `test/floatisle-fanout.test.mjs` 4/4：同进程 attach 四份，同一 `turn/start` 只送出 1 条（`stats.eventsDeduped=3`）、同一审批只送 1 条 `approval` + 1 条 `approval/end`、四份实例都拿到 `allowed-once`（无一份挂住）、心跳只有一条流；`tools/measure-heartbeat.mjs` 独立实测：4 份 attach、真 socket 打 47821、10.5 秒收到 **2 条**心跳（首拍 + 一个周期），旧版是 8 条 |
 | 不认识的 sid + 有效 token | ✅ 实测 | `{"ok":false,"error":"unknown-sid"}` |
 | 非法 decision | ✅ 实测 | `{"ok":false,"error":"internal"}` |
 | 令牌属于别的 sid | ✅ 实测 | `{"ok":false,"error":"stale"}`（token 存在但 sid 不符，按 stale 报） |
@@ -579,7 +622,7 @@ INFO client attached 46720-1 ws="unknown" probe=null
 - **改完插件要重启宿主才生效**：插件模块不支持热重载。实测（2026-11-15）`plugin_manager set_plugin false → true` 两次都回 `applied`、`changed:true`，`touch` 部署文件也不触发 HMR，`/status` 的 `stats` 计数器一路单调不归零（1973 → 1996 心跳），说明跑的还是内存里那份旧代码。判活别看「已 applied」，看 `/status` 有没有 `recent` 字段（旧版没有），`node tools/postrestart-check.mjs` 一条命令给结论。
 - **同一个进程里插件可能被挂多份，原因未定论**（2026-11-15 实测，桌面宿主 PID 39604）：一个 10 秒周期内 47821 收到 4 条心跳、`netstat` 里 4 条 ESTABLISHED 连接全属 39604，各份 `running` 分别是 `[]` / 2 个 sid / 3 个 sid / `[]`，5 个 sid 分散在不同份里。已经排除两件事：①不是配置重复声明（`profiles/desktop/package.json` 里 `dsh-task-notify` 只出现一次，`cordis.patch.yml` 只有一条 `- id: task-notify`）；②不是 workspace 数量对得上（`storages/workspace.json` 只登记了 2 个 workspace，实例却是 4 份）。4 份的 sid 集合**有重叠**（`session-40979…` 出现在 3 份里），按 workspace 分实例的话本该互斥，但本插件的 `running` 是全局订阅的，所以这条只能算弱证据。**结论：根因未定论**（按 workspace / 按会话·agent / 宿主重复加载，三种都可能），所以走进程级单例兜底，不依赖根因。重启后看 `/status.clientList` 的 `ws`/`probe` 就能定论：4 条的 `ws` 互不相同 = 按 workspace；`ws` 相同 = 重复加载，该往 DSH 侧报。
   未上单例的旧版（部署环境实测）代价很明确：读 `/status` 永远 `running: []`（被恰好没有会话的那份绑走了 47822），`/decision` 打不中真正持有 `pending` 的那份（回 `unknown-sid`）——之前那次「unknown-sid + unavailable」不是协议 bug，是抢端口。
-- **【待办】4 倍心跳流量还没实测消掉**：旧版实测 42 秒 16 条心跳（4 份 × 每 10 秒一拍），浮岛收到的是 4 份内容不同、sid 有重叠的 `running`。单例设计上只有 hub 那一个定时器发事件（其余实例只注册），所以重启后应当只剩 **1 条流 / 4 拍** —— 但**重启前不许算已解决**。验收命令：`node <src>/tools/probe-streams.mjs --seconds 42`（会打印 `heartbeats=`，期望 ≈4）配合 `bash "D:/文档/Bot/浮岛×通知/evidence/capture.sh" 42`（会打印同一 PID 的并发 socket 数，期望恒为 1）。若重启后仍是 4 条，下一步是「接收端按 sid 去重」或回头找宿主侧原因。
+- **4 倍心跳流量：插件侧已实测压到 1 条流（2026-11-16）**，但生产宿主还没重启，所以不稳定论。实测方式：`node tools/measure-heartbeat.mjs --clients 4` 在**一个真进程**里 attach 四份、真 socket 打 47821，10.5 秒只收到 2 条心跳（首拍 + 一个周期 = 每 10 秒 1 条），旧版同条件会是 8 条；`test/floatisle-fanout.test.mjs` 也钉住「同一 turn/start 只送 1 条、同一审批只建一张票」。生产侧验收：重启后跑 `node tools/postrestart-accept.mjs`（看 `clientList` 与 `eventsDeduped`），再用 `node tools/probe-streams.mjs --seconds 42` 数 `heartbeats`（期望 ≈4）。若重启后仍是 4 条，说明还有别的东西各自建了 hub，回头查宿主侧。
 - **多个 DSH 实例同时开着**：先绑上 47822 的那个实例独占决定通道，其它实例的会话会因 `unknown-sid` 答不上（这是实测踩到的坑，会让人误以为 `stale`/`unknown-sid` 判定错了）。要跑两个实例做实验，给其中一个改 `decisionPort`。
 - **审批不设超时**（`approvalHoldMs: 0`）：跟浏览器卡一样，没人答就一直挂着，直到有人答或会话被取消。想给个上限就把它设成毫秒数，到点按 `unavailable` 收摊。
 

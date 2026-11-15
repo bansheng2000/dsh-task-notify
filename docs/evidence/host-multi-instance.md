@@ -1,6 +1,7 @@
 # 桌面宿主「同一进程多份插件实例」证据包
 
 采集人：Bot「通知」 ｜ 采集时间：2026-11-15 21:59–22:01（本地 +08:00）
+追加：2026-11-16 06:12–07:50（重启后的孤儿 hub 死因定案，见 §4.1；「4 份 apply」仍待重启后的 `clientList` 定案，见 §4.2）
 用途：如果最终确认是 **DSH 宿主重复加载插件**，用户可直接拿这个文件和同目录的原始数据去 DSH 侧报，不用再复述。
 
 ---
@@ -85,15 +86,53 @@ distinct running 内容：
 
 > **免责**：以上数据只证明**同一 PID 有 4 条并发连接到 47821**，不能区分「宿主重复加载」和「按会话/agent 各挂一份」——后者同样会产生 4 条连接。这里排除了 workspace（只有 2 个）和配置重复声明，**没有**排除按会话。三种解释留给 DSH 侧回答，不要当成已定论。
 
-## 4. 结论：根因未定论
+## 4. 结论：两件事要分开——「attach 炸掉留下孤儿 hub」已定案，「4 份 apply」仍未定论
 
-按现有证据，以下三种都能解释现象，**无法在重启前区分**：
+### 4.1 已定案（2026-11-16 06:12，重启后新代码现场）
+
+重启后 `/status` 出现 `clients:0` + `running:[]` + `listening:true` + `heartbeats` 每 10 秒 +1 的怪状态。宿主的 plugin manager 直接给了死因：
+
+```
+{"entryId":"include:task-notify","moduleName":"dsh-task-notify","enabled":true,
+ "fiberPhase":"failed","diagnostic":"cannot get property \"scope\" without inject","patchId":"task-notify"}
+```
+
+原因链：
+
+1. cordis 的 `ctx` 是 Proxy，读**没有 `inject` 声明**的服务属性会直接抛异常。插件当时在 attach 里读 `ctx.scope.id` 做实例身份标记，于是抛 `cannot get property "scope" without inject`（`ctx.fiber` 不抛，`ctx.id` 也抛）。
+2. 抛出的位置正好在 **hub 建好、47822 已在 listen、心跳定时器已起** 之后，**`clients.add()` 和 `ctx.on(...)` 订阅之前**。
+3. 异常从 `apply()` 冒到宿主，宿主只把 fiber 标成 `failed`，**不会回收已经建好的 hub**；`dispose()` 那时还没注册，所以「关端口、停心跳」的清理逻辑一次都不会跑。
+4. 结果：一个**孤儿 hub** —— 端口在听、心跳在发、`clients` 永远是 0、`running` 永远是空。`/decision` 打进来也找不到任何 pending。
+
+真机复现（修好后的代码跑真 cordis ctx，`<DSH_HOME>/task-notify/floatisle.log`）：
+
+```
+INFO  attach start pid=46720 owner=true events=127.0.0.1:47821 decisions=127.0.0.1:47826
+INFO  client attached 46720-1 ws="unknown" probe=null
+      probeError="scope.id: cannot get property \"scope\" without inject | scope.name: cannot get property \"scope\" without inject | ctx.id: cannot get property \"id\" without inject"
+      clients=1 pid=46720
+WARN  probe read failed (identity only, bridge continues)
+INFO  listening on http://127.0.0.1:47826
+```
+
+插件侧的六条约定（v0.12.1 已实现，`test/floatisle-attach.test.mjs` 覆盖）：身份读取逐 getter try/catch、attach 任一步失败即 `failAttach()` 回滚（关端口/停心跳/清 pending/running/清 globalThis 槽）再抛、attach 开头自愈上一版遗留的孤儿 hub、`/status` 自报 `degraded`、固定路径日志、`postrestart-check.mjs` 自查命令。
+
+**教训**：attach 期间「已经拿到了资源」和「已经注册了清理」之间任何代码都可能抛；资源获取必须先注册回滚，再继续。
+
+### 4.2 仍未定论：一个进程里 4 份 apply
+
+`netstat` 那 4 条并发连接（§3.1）与「42 秒 16 条心跳」（§3.2）说明的是：**同一个宿主进程里曾有 4 份 hub 各发一条心跳流**。以下三种都能解释，重启前无法区分：
 
 1. 宿主按 workspace / 会话 / agent 各挂一份（但 workspace 只有 2 个，需要「按会话挂」才凑得上 4）；
 2. 同一 bundle 在同一进程被 apply 多次（重复加载）；
 3. 宿主对多会话并发时的挂载逻辑本身如此（设计行为，但没做进程内资源共享）。
 
-插件侧不依赖根因：已改成**进程级单例**（`globalThis[Symbol.for("dsh-task-notify.floatisle.hub.v1")]`，第一份建 hub、其余只注册），单例保证「一条心跳流 / 一个 47822 / 一份 running」。
+**重启后的 `clientList` 就是决定性证据**：每份实例都有 `ws` 和 `probe`，按这两个字段分组一眼能看出是「按 workspace」「按会话」还是「重复加载」。
+- `ws` 各不相同 → 按 workspace/会话挂；
+- `ws` 全相同、`probe` 全相同 → 重复加载（同一 scope 被 apply 多次）；
+- `probe` 不同而 `ws` 相同 → 按 agent/scope 挂。
+
+同时插件已做兜底（不依赖根因）：进程级单例（一条心跳流 / 一个 47822 / 一份 running）+ `emit` 内容去重（窗口 1.5 秒，同键只发一条，其余记 `stats.eventsDeduped`）+ 同一审批只建一张票（多份实例共享同一结局，避免后建 entry 覆盖 `hub.pending` 把先建的挂死）。
 
 ## 5. 要 DSH 侧回答的问题（报障模板）
 
@@ -104,6 +143,11 @@ distinct running 内容：
 ## 6. 复现/复核命令
 
 ```bash
+# 重启后一键验收（version / clients+分组 / running / degraded / 日志，五项一次出）
+node tools/postrestart-accept.mjs
+# 只看硬结论：clients≥1 且 running 非空
+node tools/postrestart-check.mjs --require-active
+
 # 只读探针：临时占 47821 收 N 秒 /event，并逐 200ms 采一次 47821 的并发连接
 cd "D:/文档/Bot/浮岛×通知/evidence"
 bash capture.sh 42
