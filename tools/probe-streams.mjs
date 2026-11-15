@@ -60,6 +60,7 @@ setTimeout(() => {
     g.last = l.t;
   }
   console.log(`\nheartbeats=${beats.length}  distinct_running_sets=${groups.size}  window=${lines[0]?.t ?? "-"} .. ${lines.at(-1)?.t ?? "-"}`);
+  console.log("注意：按 running 内容分组不等于实例数（running 会随 turn 变化），实例数看同一 PID 的并发连接数（capture.sh 的 netstat.log）。");
   const sets = [...groups.values()];
   sets.forEach((g, i) => {
     console.log(`  stream[${i}] beats=${g.n} sids=${g.sids.length} ${JSON.stringify(g.sids)}`);
