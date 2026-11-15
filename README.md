@@ -454,7 +454,39 @@ config:
 | --- | --- | --- |
 | `POST /jump` | `{"sid"}` | `{"ok":true,"seq"}` / `{"ok":false,"error":"unknown-sid"\|"internal","message"}` |
 | `POST /decision` | `{"sid","decision":"allow"\|"deny","token"}` | `{"ok":true,"outcome"}` / `{"ok":false,"error":"stale"\|"not-pending"\|"unknown-sid"\|"internal","message"}` |
-| `GET /status` | — | `{running, pending, stats}`，排障用 |
+| `GET /status` | — | `{running, pending, recent, clients, pid, epoch, stats}`，排障用 |
+
+`stats` 的计数口径（别混用；2026-11-15 因为「心跳在涨」被误读成「桥在正常送」，所以拆开了）：
+
+| 字段 | 含义 |
+| --- | --- |
+| `eventsAttempted` | 发起的 POST 总数 |
+| `eventsSent` | 拿到 200/204 的次数 —— **只有它能跟浮岛收到的条数对账** |
+| `eventsFailed` | 连不上 / 超时 / 非 2xx 的次数 |
+| `lastEventAt` | 最近一次**送达**的时间；浮岛没在听时它会冻住，这是它的用途 |
+| `lastEventAttemptAt` | 最近一次**发起**的时间；心跳还活着就能看出在重试 |
+| `heartbeats` / `heartbeatsSent` / `heartbeatsFailed` | 心跳拍数 / 其中送达 / 其中失败 |
+| `clients` | 这个进程里挂了几份插件实例（共享同一套桥，见下节） |
+
+### 一个进程多份实例：进程级单例（2026-11-15 实测）
+
+桌面宿主会在**同一个进程**里把插件多次实例化。实测 PID 39604：同一个 10 秒周期里
+47821 收到 **4 条心跳**（`netstat` 确认 58161/58166/58167/58168 四条连接都属 39604），
+每份实例各有一张 `running` 表、各起一个定时器、各自去 bind 47822。后果是实打实的两个：
+
+- 浮岛按「`running` 权威」处理，会拿到 4 个内容不同的 `running` 数组（有的空、有的 2 个 sid、有的 3 个）→ 行会闪；
+- 47822 被其中**恰好没有会话**的那份绑走 → 读 `/status` 永远 `running: []`，`/decision` 也打不中真正持有 `pending` 的那份实例（回 `unknown-sid`）。
+
+所以共享资源（`sendEvent`/`running`/`pending`/`knownSids`/`recent`/心跳定时器/47822/jump 队列）
+全挂在 `globalThis[Symbol.for("dsh-task-notify.floatisle.hub.v1")]` 的进程级 hub 上：
+**第一份 attach 创建，其余只注册成 client**（`/status.clients` 就是注册数）。
+`workspaceName` / `onJump` 这类与 fiber 相关的东西仍按 client 各自保留；`pending` 是共享的，
+所以任何一份实例提出的审批，都能被唯一那个 47822 答掉。
+
+`dispose` 只有 **client 数为 0** 时才真的拆桥并关端口 —— 桌面宿主按会话/按 agent 卸载实例时，
+不能让第一条卸载把整条桥带走。`test/floatisle-singleton.test.mjs` 用「同进程 attach 两次」覆盖了这四条。
+
+`/jump` 仍然只登记不聚焦
 
 跳转不是服务端能直接做的事（界面在浏览器里），所以 `/jump` 只是把 sid 记进待跳队列，由 `lib/client.js` 每 3 秒轮询 `GET /_task-notify/jump` 消费后调 `openSession` 切过去，延迟上限就是 3 秒。因此 `/jump` 的 `ok:true` 含义是**已排队且确认有页面在轮询**；页面没开着（30 秒内没有轮询）就回 `ok:false` / `internal`，不假装跳了。
 
@@ -486,6 +518,7 @@ ctx.waterfall(scopeTarget(agent, agent), "approval/request", req, () => Promise.
 
 | 场景 | 结果 | 关键证据 |
 | --- | --- | --- |
+| 岛答 allow（进程级单例版复跑） | ✅ 实测 | `work/e2e/hub1.jsonl`（2026-11-15 21:45）：重构后单实例 1 条 `approval`，`token===callId`、`tool=pwsh`；`/decision allow` 回 `{"ok":true,"outcome":"allowed-once"}`；`approval/end from=island`；同 token 重放 `stale`；`turn/end reason=completed` |
 | 岛答 allow | ✅ 实测 | `approval` 带 `token=callId`、`tool=pwsh`、`reason`、`displayReason`（中文字符串）；`/decision` 2ms 回 `{"ok":true,"outcome":"allowed-once"}`；工具真执行（写出 `hello`）、`turn/end reason=completed`。最终版代码复跑 `work/e2e/allow-final2.jsonl`：连续 7 条 approval 全部 `token===callId`、7 次 `/decision` 全 `allowed-once`、7 条 `approval/end from=island`，每条随后重放都得 `stale` |
 | 岛答 deny | ✅ 实测 | `{"ok":true,"outcome":"rejected"}`；DSH 没有绕过沙箱，那一轮以 `completed` 结束 |
 | 旧 token 再发 | ✅ 实测 | `{"ok":false,"error":"stale"}` |
