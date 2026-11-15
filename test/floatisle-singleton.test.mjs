@@ -113,6 +113,9 @@ test("两份实例共享一个反向端口（clients=2，同一个 pid）", asyn
   assert.equal(one.pid, process.pid);
   assert.equal(bridgeA.config.decisionPort, DECISION_PORT);
   assert.equal(bridgeB.config.decisionPort, DECISION_PORT, "后一份实例要沿用已有端口");
+  assert.equal(one.clientList.length, 2, "clientList 要能分辨几份实例");
+  assert.notEqual(one.clientList[0].id, one.clientList[1].id, "每份实例要有不同 id");
+  assert.ok(one.clientList.every((c) => typeof c.since === "string"), "每份实例要记 attach 时间");
 });
 
 test("同一进程只有一份心跳流", async () => {

@@ -71,6 +71,11 @@ console.log(
 console.log(`lastEventAt(delivered)=${s.lastEventAt} lastEventAttemptAt=${s.lastEventAttemptAt}`);
 console.log(`running: ${JSON.stringify(data.running ?? [])}`);
 console.log(`pending: ${JSON.stringify(data.pending ?? [])}`);
+console.log(`clients: ${data.clients ?? "(旧版没有)"} pid: ${data.pid ?? "-"} epoch: ${data.epoch ?? "-"}`);
+if (Array.isArray(data.clientList)) {
+  for (const one of data.clientList) console.log(`  client ${one.id} since=${one.since} ws=${JSON.stringify(one.ws)} probe=${JSON.stringify(one.probe)}`);
+  if (data.clients > 1) console.log("NOTE 这个进程里有 >1 份实例：单例会把它们收成一条心跳流，但根因未定论，看上面 ws/probe 判定");
+}
 
 if (typeof s.eventsAttempted === "number") {
   const sum = (s.eventsSent ?? 0) + (s.eventsFailed ?? 0);

@@ -483,6 +483,8 @@ config:
 `workspaceName` / `onJump` 这类与 fiber 相关的东西仍按 client 各自保留；`pending` 是共享的，
 所以任何一份实例提出的审批，都能被唯一那个 47822 答掉。
 
+`/status` 新增 `clientList`：每份实例一条 `{id, since, ws, probe}`（`probe` 是 `ctx.fiber.id` / `ctx.scope.id` / `ctx.id` 里能拿到的字符串）。桌面宿主实测有 4 份实例，**它们的出现原因在重启前没有定论**（见已知限制），所以要能一眼看出这 4 条是「4 个不同 workspace」还是「同一份被挂了 4 次」。
+
 `dispose` 只有 **client 数为 0** 时才真的拆桥并关端口 —— 桌面宿主按会话/按 agent 卸载实例时，
 不能让第一条卸载把整条桥带走。`test/floatisle-singleton.test.mjs` 用「同进程 attach 两次」覆盖了这四条。
 
@@ -537,6 +539,8 @@ ctx.waterfall(scopeTarget(agent, agent), "approval/request", req, () => Promise.
 - `/jump` 的延迟上限是 3 秒（客户端轮询间隔）；页面没开着时跳不过去，返回 `ok:false`，浮岛那边请按失败给可见反馈。
 - **端口被占**：47822 绑不上时（例如上一个宿主的进程还没退）事件照样推得出去，但决定收不到——此时每条审批都会在送达后立刻按 `unavailable` 收摊，`GET /status` 的 `listenError` 会写明原因，日志里也有 `cannot listen on 127.0.0.1:47822`。
 - **改完插件要重启宿主才生效**：插件模块不支持热重载。实测（2026-11-15）`plugin_manager set_plugin false → true` 两次都回 `applied`、`changed:true`，`touch` 部署文件也不触发 HMR，`/status` 的 `stats` 计数器一路单调不归零（1973 → 1996 心跳），说明跑的还是内存里那份旧代码。判活别看「已 applied」，看 `/status` 有没有 `recent` 字段（旧版没有），`node tools/postrestart-check.mjs` 一条命令给结论。
+- **同一个进程里插件可能被挂多份，原因未定论**（2026-11-15 实测，桌面宿主 PID 39604）：一个 10 秒周期内 47821 收到 4 条心跳、`netstat` 里 4 条 ESTABLISHED 连接全属 39604，各份 `running` 分别是 `[]` / 2 个 sid / 3 个 sid / `[]`，5 个 sid 分散在不同份里。已经排除两件事：①不是配置重复声明（`profiles/desktop/package.json` 里 `dsh-task-notify` 只出现一次，`cordis.patch.yml` 只有一条 `- id: task-notify`）；②不是 workspace 数量对得上（`storages/workspace.json` 只登记了 2 个 workspace，实例却是 4 份）。4 份的 sid 集合**有重叠**（`session-40979…` 出现在 3 份里），按 workspace 分实例的话本该互斥，但本插件的 `running` 是全局订阅的，所以这条只能算弱证据。**结论：根因未定论**（按 workspace / 按会话·agent / 宿主重复加载，三种都可能），所以走进程级单例兜底，不依赖根因。重启后看 `/status.clientList` 的 `ws`/`probe` 就能定论：4 条的 `ws` 互不相同 = 按 workspace；`ws` 相同 = 重复加载，该往 DSH 侧报。
+  未上单例的旧版（部署环境实测）代价很明确：读 `/status` 永远 `running: []`（被恰好没有会话的那份绑走了 47822），`/decision` 打不中真正持有 `pending` 的那份（回 `unknown-sid`）——之前那次「unknown-sid + unavailable」不是协议 bug，是抢端口。
 - **多个 DSH 实例同时开着**：先绑上 47822 的那个实例独占决定通道，其它实例的会话会因 `unknown-sid` 答不上（这是实测踩到的坑，会让人误以为 `stale`/`unknown-sid` 判定错了）。要跑两个实例做实验，给其中一个改 `decisionPort`。
 - **审批不设超时**（`approvalHoldMs: 0`）：跟浏览器卡一样，没人答就一直挂着，直到有人答或会话被取消。想给个上限就把它设成毫秒数，到点按 `unavailable` 收摊。
 
