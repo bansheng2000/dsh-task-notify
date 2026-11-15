@@ -104,7 +104,7 @@ IM 通知要经过微信/飞书，慢、还有 12 小时窗口这类坑；人就
 
 ## 配置
 
-插件不调 `ctx.settings.register()`，直接导出 `Config`；配置写在 loader 条目 `task-notify` 的 `config.rules` 下（见 `cordis.patch.yml`），也可被设置卡片覆盖。
+插件不调 `ctx.settings.register()`，直接导出 `Config`；配置写在 loader 条目 `task-notify` 的 `config.rules` 下（见 `cordis.patch.yml`），也可被设置卡片覆盖。浮岛桥的配置在同一层级的 `config.floatisle` 下（见「浮岛（FloatIsle）桥」一节）。
 
 ```yaml
 config:
@@ -416,15 +416,107 @@ curl http://127.0.0.1:19387/api/dsh-task-notify-settings/describe
 | 卡片上按钮毫无反应、没有红字 | v0.6.1 之前 `bridgePost` 的 fetch / JSON 解析异常会直接 reject，调用方没接住。旧版本请先看浏览器控制台；新版会把「连不上设置桥」「返回 HTTP 401 而不是 JSON」直接显示在卡片底部。 |
 | DSH 启动即崩，报 `invalid plugin, expect function or object with an "apply" method, received undefined`（v0.5.0 修） | `lib/client.js` 的工厂**没有 `return module.exports`**。宿主 cordis 拿工厂返回值当插件对象，只往 `exports` 上挂而不 return，得到 undefined 就崩。宿主自己 grep 不到这个字符串（它在 `app.asar/app.asar` 内层），错误原文见 `%APPDATA%\@deepseek-ai\dsh-desktop\logs\crash-*-web-boot.log`。`test/client.mjs` 里已加断言兜这条：`factory()` 的返回值必须有 `apply`。 |
 
+## 浮岛（FloatIsle）桥
+
+桌面浮岛（`D:\文档\Bot\floatisle\ref\FloatIsle`）的任务面板要显示「哪个会话在跑 / 在等你回答 / 在等你批准」，并且让人在岛上直接点「批准 / 拒绝」——点下去要真的过 DSH 的审批，不是只能看。这一段只在 `lib/floatisle.js`，与上面的 IM 推送、系统通知、未读标记完全独立：桥挂了不影响通知，通知挂了也不影响桥。
+
+```yaml
+config:
+  floatisle:
+    enabled: true            # 总开关；关掉就不推事件也不开反向端口
+    eventHost: 127.0.0.1     # 浮岛的接收端
+    eventPort: 47821
+    decisionHost: 127.0.0.1  # 本插件监听（浮岛 POST /jump /decision 到这里）
+    decisionPort: 47822
+    heartbeatMs: 10000       # 浮岛 25 秒收不到心跳就隐藏任务区
+    turnEndHoldMs: 5000      # 只是记账口径，和浮岛那侧的 5 秒对齐
+    approvalHoldMs: 0        # 0 = 审批不设超时；设了到点按 unavailable 收摊
+```
+
+### 正向：本插件 → 浮岛（`POST 127.0.0.1:47821/event`）
+
+| type | 字段 | 说明 |
+| --- | --- | --- |
+| `turn/start` | `sid, ws, turn, ts` | 会话开始跑一轮；同时进 `running` |
+| `turn/end` | `sid, ws, turn, reason, ts` | `reason` 取 `reason.kind`（`completed` / `failed` / `cancelled` / …）；先摘 `running` 再发，浮岛那边自己留 5 秒 |
+| `question` | `sid, ws, brief, ts` | `ask_user` 类选择，`brief` 是首个问题（无问题文本时退化成第一个选项的 label），截 200 字 |
+| `approval` | `sid, ws, tool, token, callId, reason?, displayReason?, ts` | 有工具要人批；`token` 优先取 DSH 的 `callId`，没有才自造 UUID |
+| `approval/end` | `sid, token, outcome, from, ts` | `outcome` ∈ `allowed-once` / `rejected` / `cancelled` / `unavailable`；`from` ∈ `island` / `downstream`（谁先答的） |
+| `heartbeat` | `running, ts` | 每 10 秒一次。`running` **只装真实在跑的 sid**：`turn/end` 当场摘掉，答完的审批也不会让它多留 |
+
+浮岛 25 秒收不到心跳就隐藏任务区，所以心跳是常驻定时器（`unref`，不阻塞进程退出）。浮岛没开着时推送失败只计数，不刷屏。
+
+### 反向：浮岛 → 本插件（本插件监听 `127.0.0.1:47822`）
+
+只有本机来源能进来（非环回一律 403）。
+
+| 路径 | body | 回 |
+| --- | --- | --- |
+| `POST /jump` | `{"sid"}` | `{"ok":true,"seq"}` / `{"ok":false,"error":"unknown-sid"\|"internal","message"}` |
+| `POST /decision` | `{"sid","decision":"allow"\|"deny","token"}` | `{"ok":true,"outcome"}` / `{"ok":false,"error":"stale"\|"not-pending"\|"unknown-sid"\|"internal","message"}` |
+| `GET /status` | — | `{running, pending, stats}`，排障用 |
+
+跳转不是服务端能直接做的事（界面在浏览器里），所以 `/jump` 只是把 sid 记进待跳队列，由 `lib/client.js` 每 3 秒轮询 `GET /_task-notify/jump` 消费后调 `openSession` 切过去，延迟上限就是 3 秒。因此 `/jump` 的 `ok:true` 含义是**已排队且确认有页面在轮询**；页面没开着（30 秒内没有轮询）就回 `ok:false` / `internal`，不假装跳了。
+
+`{"ok":true}` 的含义是**决定已注入 DSH 并落定**（等瀑布真的把结果返回去了才回），不是「我收到了」。注入失败必须 `ok:false`；浮岛 1 秒超时会显示「超时」，与「被拒(stale)」分开。
+
+`token` 的寿命不是时间，是「该审批还 pending」：`approval/end` 一发出去，这个 token 再送来一律 `stale`。
+
+### 注入路径（为什么不是调什么「注入 API」）
+
+`@deepseek-ai/dsh-user-approval` 决定一条审批时走
+
+```
+ctx.waterfall(scopeTarget(agent, agent), "approval/request", req, () => Promise.resolve("unavailable"))
+```
+
+瀑布里**谁先答谁赢**，兜底 `unavailable`（fail-closed）。本插件用 `prepend` 抢在 `dsh-api-remotes`（转浏览器审批卡的那一位）之前注册应答者，拿到请求后：
+
+1. **立刻**调 `next()` 把下游（浏览器卡、ACP、SDK）挂起来——不 await 它再返回，那是阻断；Chief 定版明确要求不得阻断浏览器卡；
+2. 同时把这条审批挂进 `pending`，往浮岛发 `approval` 事件；
+3. 仲裁下游与岛：下游给出**真答案**（`allowed-once` / `rejected` / `cancelled`）就用下游的，先答先赢；下游只给出兜底的 `unavailable` 就继续等岛。
+   **不能直接 `Promise.race([下游, 岛])`**：瀑布末端的缺省应答者 `() => 'unavailable'` 是立刻兑现的，race 会永远由下游瞬赢，岛连说话的机会都没有（真机首跑就是这样，DSH 报 `requires approval, but no approval channel is available`）；
+4. 不管谁赢都发一条 `approval/end`，浮岛据此把那行收掉，不留「等你批准」僵尸；
+5. 会话被 abort（`req.signal`）时岛那一侧立刻按 `cancelled` 收掉，不把浮岛的行挂着；
+6. 浮岛没开着（`approval` 送不到 47821）或反向端口没绑上（收不到决定）时，立刻按 `unavailable` 收摊，保持 DSH 原来的 fail-closed——不能让会话等一个永远不会来的答案。
+
+### 真机证据（2026-11-15，真 DSH CLI + 假浮岛，`work/e2e/`）
+
+跑法：测试 home `E:/dsh-notify-test`（`profiles/notifytest`，bundles `dsh-base + dsh-headless`，approval policy `ask`，`dshIm` 用桩），插件以 `file:` 装进该 profile；浮岛侧用 `tools/island-sim.mjs` 真监听 47821、真往 47826 回 `/decision`。沙箱必须在 E: 盘（D: 盘上 `SetNamedSecurityInfoW failed (Win32 5)`，命令跑不起来）。
+
+| 场景 | 结果 | 关键证据 |
+| --- | --- | --- |
+| 岛答 allow | ✅ 实测 | `approval` 带 `token=callId`、`tool=pwsh`、`reason`、`displayReason`（中文字符串）；`/decision` 2ms 回 `{"ok":true,"outcome":"allowed-once"}`；工具真执行（写出 `hello`）、`turn/end reason=completed`。最终版代码复跑 `work/e2e/allow-final2.jsonl`：连续 7 条 approval 全部 `token===callId`、7 次 `/decision` 全 `allowed-once`、7 条 `approval/end from=island`，每条随后重放都得 `stale` |
+| 岛答 deny | ✅ 实测 | `{"ok":true,"outcome":"rejected"}`；DSH 没有绕过沙箱，那一轮以 `completed` 结束 |
+| 旧 token 再发 | ✅ 实测 | `{"ok":false,"error":"stale"}` |
+| 已答再发（同 token） | ✅ 实测 | `{"ok":false,"error":"stale"}` |
+| 空 token | ✅ 实测 | `{"ok":false,"error":"not-pending"}` |
+| 不认识的 sid + 有效 token | ✅ 实测 | `{"ok":false,"error":"unknown-sid"}` |
+| 非法 decision | ✅ 实测 | `{"ok":false,"error":"internal"}` |
+| 令牌属于别的 sid | ✅ 实测 | `{"ok":false,"error":"stale"}`（token 存在但 sid 不符，按 stale 报） |
+| 岛答 cancelled（会话被取消） | ⬜ 未测 | headless 没有取消入口；MSYS 的 `kill -INT` 对原生 exe 是强杀、`AttachConsole` 失败（6/87），拿不到真的 `signal.abort()`。桥内 abort→`cancelled` 由 `test/floatisle.test.mjs` 覆盖（2ms），真机待桌面客户端空闲时补 |
+
+### 已知限制
+
+- **岛先答会让已经弹出来的浏览器审批卡变成哑点击**（那张卡还在，再点也不生效）。这是「先答先赢」+「并存」的必然结果，定版时明确不做拦截：先不做，等真用出痛点再加机制。
+- 插件只在**见过 `turn/start` 之后**才知道一个会话在跑；插件热重载/宿主重启时已经在跑的那一轮，要等下一次 `turn/start` 才进 `running`（没有历史扫描）。
+- 没有 `turn/end` 也没有任何事件的 sid 会在 `running` 里留到 2 小时（`RUNNING_MAX_AGE_MS`），防的是宿主异常退出留下的僵尸行。
+- `/jump` 的延迟上限是 3 秒（客户端轮询间隔）；页面没开着时跳不过去，返回 `ok:false`，浮岛那边请按失败给可见反馈。
+- **端口被占**：47822 绑不上时（例如上一个宿主的进程还没退）事件照样推得出去，但决定收不到——此时每条审批都会在送达后立刻按 `unavailable` 收摊，`GET /status` 的 `listenError` 会写明原因，日志里也有 `cannot listen on 127.0.0.1:47822`。
+- **多个 DSH 实例同时开着**：先绑上 47822 的那个实例独占决定通道，其它实例的会话会因 `unknown-sid` 答不上（这是实测踩到的坑，会让人误以为 `stale`/`unknown-sid` 判定错了）。要跑两个实例做实验，给其中一个改 `decisionPort`。
+- **审批不设超时**（`approvalHoldMs: 0`）：跟浏览器卡一样，没人答就一直挂着，直到有人答或会话被取消。想给个上限就把它设成毫秒数，到点按 `unavailable` 收摊。
+
 ## 文件
 
 ```
 lib/index.js       插件本体（Config / apply / 文案 / 去重 / 多渠道扇出 / 状态路由 / 桥接线）
 lib/bridge.js      设置桥：describe / mutate / targets / test / presence / alerts 回环路由
+lib/floatisle.js   浮岛桥：47821 正向推送（心跳 + 四类事件）、47822 反向接收（/jump /decision）、审批应答位
 lib/client.js      设置卡片（window.__ModuleLoader__.load 形态，挂 plugins.row.config）
 cordis.patch.yml   bundle patch（- insert: 创建 loader 条目 + 配置示例）
 package.json       main=lib/index.js, exports./client=lib/client.js, dsh.bundle.patch / dsh.client
 README.md          本文件
 test/selftest.mjs  服务端自检（54 项断言）
 test/client.mjs    设置卡片自检（假 window + 假 react，渲染成纯对象树断言；含按钮点击、字段/工作区勾选写回、桥失败的回归用例，11 组）
+test/floatisle.test.mjs  浮岛桥自检（假 ctx + 假浮岛接收端，28 项断言：四类事件、心跳 running、审批赛跑两个方向、token 一次性、abort、error 码、跳转队列）
 ```
