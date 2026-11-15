@@ -2,10 +2,13 @@
 /*
  * 重启后验活：判断内存里跑的是不是新代码，并贴 recent[0] 的原始报文。
  *
- * 用法：node tools/postrestart-check.mjs [--expect-port 47822]
+ * 用法：node tools/postrestart-check.mjs [--expect-port 47822] [--expect-running <sid>] [--require-active]
  *   exit 0 = 新代码生效（/status 里有 recent 字段）
  *   exit 2 = 端口不通（宿主没起来 / 插件没激活）
  *   exit 3 = 端口通、但是旧版（没有 recent 字段）→ 宿主没重载
+ *   exit 4 = --expect-running 给的 sid 不在 running 里（运行态失真）
+ *   exit 5 = --require-active 但 running 为空（会话在跑却没有运行态）
+ *   exit 6 = clients=0 或 degraded 非空（孤儿桥：端口在听、没人订阅）
  * 脚本最后会自己打一行 `EXIT n`：别用 `| tail` 之类去包它，管道会吃掉 $?。
  *
  * 判据（2026-11-15 实测得出，别改成语义猜法）：
@@ -26,6 +29,8 @@ const port = portArg >= 0 ? Number(argv[portArg + 1]) : 47822;
 // 看它到底在不在 running 里（不在 = 心跳里的运行态是假的）。
 const runningArg = argv.indexOf("--expect-running");
 const expectRunning = runningArg >= 0 ? String(argv[runningArg + 1] ?? "") : "";
+// 会话正开着时用这个：running 必须非空、clients 必须 ≥1，别让「桥看着活、其实没人订阅」蒙混过去。
+const requireActive = argv.includes("--require-active");
 
 function get(path) {
   return new Promise((resolve) => {
@@ -72,8 +77,9 @@ console.log(`lastEventAt(delivered)=${s.lastEventAt} lastEventAttemptAt=${s.last
 console.log(`running: ${JSON.stringify(data.running ?? [])}`);
 console.log(`pending: ${JSON.stringify(data.pending ?? [])}`);
 console.log(`clients: ${data.clients ?? "(旧版没有)"} pid: ${data.pid ?? "-"} epoch: ${data.epoch ?? "-"}`);
+console.log(`degraded: ${data.degraded === undefined ? "(旧版没有)" : JSON.stringify(data.degraded)} logFile: ${data.logFile ?? "-"}`);
 if (Array.isArray(data.clientList)) {
-  for (const one of data.clientList) console.log(`  client ${one.id} since=${one.since} ws=${JSON.stringify(one.ws)} probe=${JSON.stringify(one.probe)}`);
+  for (const one of data.clientList) console.log(`  client ${one.id} since=${one.since} ws=${JSON.stringify(one.ws)} probe=${JSON.stringify(one.probe)} probeError=${JSON.stringify(one.probeError ?? null)}`);
   if (data.clients > 1) console.log("NOTE 这个进程里有 >1 份实例：单例会把它们收成一条心跳流，但根因未定论，看上面 ws/probe 判定");
 }
 
@@ -103,6 +109,26 @@ if (!hasRecent) {
 }
 
 const recent = Array.isArray(data.recent) ? data.recent : [];
+
+// 孤儿桥：端口在听、心跳在跑，但 clients=0、running 永远空。
+// 2026-11-16 的现场就是这样——/status 看着像活着的桥，其实一个会话都没订阅，必须非零退出。
+const clients = typeof data.clients === "number" ? data.clients : null;
+if (data.degraded) {
+  console.log(`FAIL /status 自报 degraded=${data.degraded}（clients=${clients} listening=${s.listening}）—— 资源在、订阅没挂上`);
+  console.log(`     日志：${data.logFile ?? "(旧版没有 logFile)"}`);
+  console.log("RESULT 桥是孤儿（端口在听但没有订阅者），要重启宿主");
+  finish(6);
+}
+if (clients !== null && clients === 0) {
+  console.log("FAIL clients=0：这个进程里没有任何插件实例挂在这套桥上");
+  finish(6);
+}
+const runningList = Array.isArray(data.running) ? data.running : [];
+if (requireActive && runningList.length === 0) {
+  console.log(`FAIL --require-active 但 running 为空（clients=${clients}）—— 会话在跑却没进运行态`);
+  finish(5);
+}
+
 if (expectRunning !== "") {
   const list = Array.isArray(data.running) ? data.running : [];
   if (!list.includes(expectRunning)) {

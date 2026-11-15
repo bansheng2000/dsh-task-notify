@@ -454,7 +454,7 @@ config:
 | --- | --- | --- |
 | `POST /jump` | `{"sid"}` | `{"ok":true,"seq"}` / `{"ok":false,"error":"unknown-sid"\|"internal","message"}` |
 | `POST /decision` | `{"sid","decision":"allow"\|"deny","token"}` | `{"ok":true,"outcome"}` / `{"ok":false,"error":"stale"\|"not-pending"\|"unknown-sid"\|"internal","message"}` |
-| `GET /status` | — | `{running, pending, recent, clients, pid, epoch, stats}`，排障用 |
+| `GET /status` | — | `{running, pending, recent, clients, clientList, pid, epoch, degraded, logFile, stats}`，排障用 |
 
 `stats` 的计数口径（别混用；2026-11-15 因为「心跳在涨」被误读成「桥在正常送」，所以拆开了）：
 
@@ -483,7 +483,7 @@ config:
 `workspaceName` / `onJump` 这类与 fiber 相关的东西仍按 client 各自保留；`pending` 是共享的，
 所以任何一份实例提出的审批，都能被唯一那个 47822 答掉。
 
-`/status` 新增 `clientList`：每份实例一条 `{id, since, ws, probe}`（`probe` 是 `ctx.fiber.id` / `ctx.scope.id` / `ctx.id` 里能拿到的字符串）。桌面宿主实测有 4 份实例，**它们的出现原因在重启前没有定论**（见已知限制），所以要能一眼看出这 4 条是「4 个不同 workspace」还是「同一份被挂了 4 次」。
+`/status` 新增 `clientList`：每份实例一条 `{id, since, ws, probe, probeError}`（`probe` 是 `ctx.fiber.id` / `ctx.scope.id` / `ctx.id` 里能拿到的字符串；某个 getter 读不了时记在 `probeError`，`probe` 只留能读到的）。桌面宿主实测有 4 份实例，**它们的出现原因在重启前没有定论**（见已知限制），所以要能一眼看出这 4 条是「4 个不同 workspace」还是「同一份被挂了 4 次」。
 
 `dispose` 只有 **client 数为 0** 时才真的拆桥并关端口 —— 桌面宿主按会话/按 agent 卸载实例时，
 不能让第一条卸载把整条桥带走。`test/floatisle-singleton.test.mjs` 用「同进程 attach 两次」覆盖了这四条。
@@ -526,10 +526,48 @@ ctx.waterfall(scopeTarget(agent, agent), "approval/request", req, () => Promise.
 | 旧 token 再发 | ✅ 实测 | `{"ok":false,"error":"stale"}` |
 | 已答再发（同 token） | ✅ 实测 | `{"ok":false,"error":"stale"}` |
 | 空 token | ✅ 实测 | `{"ok":false,"error":"not-pending"}` |
+| attach 抗 getter 抛异常 + 固定路径日志（2026-11-16 修复后复跑） | ✅ 实测 | 真 DSH headless（`E:/dsh-notify-test/profiles/notifytest`，cordis 真实 ctx）：`clients=1`、`running=["session-3cc5c8f2-8ed3-4004-bd44-608967952891"]` 连续 9 次采样（27 秒）都在、第 9 次采样 `pending=["call_a0839ea6205e45f0a3ff4ac4"]`；`task-notify/floatisle.log` 记下真死因 `probeError="scope.id: cannot get property \"scope\" without inject | … | ctx.id: cannot get property \"id\" without inject"`，而 attach 继续成功 |
 | 不认识的 sid + 有效 token | ✅ 实测 | `{"ok":false,"error":"unknown-sid"}` |
 | 非法 decision | ✅ 实测 | `{"ok":false,"error":"internal"}` |
 | 令牌属于别的 sid | ✅ 实测 | `{"ok":false,"error":"stale"}`（token 存在但 sid 不符，按 stale 报） |
 | 岛答 cancelled（会话被取消） | ⬜ 未测 | headless 没有取消入口；MSYS 的 `kill -INT` 对原生 exe 是强杀、`AttachConsole` 失败（6/87），拿不到真的 `signal.abort()`。桥内 abort→`cancelled` 由 `test/floatisle.test.mjs` 覆盖（2ms），真机待桌面客户端空闲时补 |
+
+### attach 要么完整挂上，要么一点资源不留（2026-11-16 孤儿 hub 事故）
+
+宿主里 `/status` 一度是 `clients:0` + `running:[]` + `listening:true`，心跳每 10 秒 +1。
+`plugin_manager list_plugins` 给的是真正的死因：
+
+```
+{ "entryId": "include:task-notify", "fiberPhase": "failed",
+  "diagnostic": "cannot get property \"scope\" without inject" }
+```
+
+cordis 的 `ctx` 是 Proxy，读一个没有 `inject` 的服务属性会直接抛异常。原来的 attach 里
+`probe` 的 IIFE 把 `ctx.fiber.id` / `ctx.scope.id` / `ctx.id` 串在一起读、**没有 try/catch**，
+异常正好落在「hub 已建、47822 已在听」之后、「`clients.add` + 订阅 `session/event`」之前，
+于是留下一个有心跳、有端口、零客户端的**孤儿 hub**，而 `apply()` 的异常被插件系统吞掉。
+真机复现（`E:/dsh-notify-test`，headless profile + cordis 真实上下文，`task-notify/floatisle.log`）：
+
+```
+INFO client attached 46720-1 ws="unknown" probe=null
+     probeError=["scope.id: cannot get property \"scope\" without inject", ...] clients=1
+```
+
+现在的约定：
+
+- 身份只用于取证：`readProbe()` 对每个 getter 单独 try/catch，读不到就 `null`，绝不阻断挂桥，失败原因写进 `probeError`。
+- attach 内任何一步失败都走 `failAttach()`：把自己从 clients 摘掉 → 最后一份时 `shutdown()`（关端口、停心跳、清 pending、清 running）→ 清 `globalThis` 槽 → 再把原异常抛给宿主。**不许留孤儿 hub**。
+- 反过来，attach 开始时若发现槽里是一个 `clients === 0` 的 hub（上一版留下的尸体），先 `shutdown()` 再建新的，自愈。
+- `/status` 自报异常：`degraded: "no-clients"`（端口在听但没人订阅）/ `"no-decision-channel"`（有人订阅但端口没起来）/ `null`（正常）。
+- 固定路径日志：`<DSH_HOME 或 ~/.dsh>/task-notify/floatisle.log`（`TASK_NOTIFY_FLOATISLE_LOG` 可覆盖，>2MB 轮转一份 `.1`），记 `attach start` / `client attached` / `probe read failed` / `listening` / `attach failed at <step>` / `hub shut down` / `client disposed`。宿主的 logger 不落盘，出问题只能靠这个文件。
+- 自查（会话正在跑时执行）：
+
+  ```bash
+  node tools/postrestart-check.mjs --require-active
+  ```
+
+  `clients === 0` 或 `degraded` 非空 → exit 6；`--require-active` 下 `running` 为空 → exit 5；
+  `--expect-running <sid>` 给的 sid 不在 `running` 里 → exit 4。
 
 ### 已知限制
 
