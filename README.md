@@ -503,6 +503,7 @@ ctx.waterfall(scopeTarget(agent, agent), "approval/request", req, () => Promise.
 - 没有 `turn/end` 也没有任何事件的 sid 会在 `running` 里留到 2 小时（`RUNNING_MAX_AGE_MS`），防的是宿主异常退出留下的僵尸行。
 - `/jump` 的延迟上限是 3 秒（客户端轮询间隔）；页面没开着时跳不过去，返回 `ok:false`，浮岛那边请按失败给可见反馈。
 - **端口被占**：47822 绑不上时（例如上一个宿主的进程还没退）事件照样推得出去，但决定收不到——此时每条审批都会在送达后立刻按 `unavailable` 收摊，`GET /status` 的 `listenError` 会写明原因，日志里也有 `cannot listen on 127.0.0.1:47822`。
+- **改完插件要重启宿主才生效**：插件模块不支持热重载。实测（2026-11-15）`plugin_manager set_plugin false → true` 两次都回 `applied`、`changed:true`，`touch` 部署文件也不触发 HMR，`/status` 的 `stats` 计数器一路单调不归零（1973 → 1996 心跳），说明跑的还是内存里那份旧代码。判活别看「已 applied」，看 `/status` 有没有 `recent` 字段（旧版没有），`node tools/postrestart-check.mjs` 一条命令给结论。
 - **多个 DSH 实例同时开着**：先绑上 47822 的那个实例独占决定通道，其它实例的会话会因 `unknown-sid` 答不上（这是实测踩到的坑，会让人误以为 `stale`/`unknown-sid` 判定错了）。要跑两个实例做实验，给其中一个改 `decisionPort`。
 - **审批不设超时**（`approvalHoldMs: 0`）：跟浏览器卡一样，没人答就一直挂着，直到有人答或会话被取消。想给个上限就把它设成毫秒数，到点按 `unavailable` 收摊。
 
