@@ -1,0 +1,52 @@
+postrestart-verify  2026-11-16T23:33:29.758Z  status=http://127.0.0.1:47822/status
+
+=== [0] 宿主身份 ===
+47821 LISTENING: TCP 127.0.0.1:47821 0.0.0.0:0 LISTENING 52996
+47821 listener pid = 52996，镜像 = floatisle.exe（这一行就是浮岛接收端；下面 [5]/[6] 的事件都发给它；pid 每次现场读，不写死）
+47822 LISTENING: TCP 127.0.0.1:47822 0.0.0.0:0 LISTENING 53740
+/status 原文（4250 字节，截断到 2400）：
+{"ok":true,"running":["session-4ca07802-ca68-4992-84ce-51fb6b7b5787"],"pending":[],"recent":[{"at":"2026-11-16T23:16:21.475Z","event":{"type":"presence","clientId":"page-cf6bac7f-12b1-4b36-8c2a-93c8fc09c20c","visible":true,"focused":true,"mountedSessionId":null,"ts":"2026-11-16T23:16:21.475Z"}},{"at":"2026-11-16T23:16:36.476Z","event":{"type":"presence","clientId":"page-cf6bac7f-12b1-4b36-8c2a-93c8fc09c20c","visible":true,"focused":true,"mountedSessionId":"session-4ca07802-ca68-4992-84ce-51fb6b7b5787","ts":"2026-11-16T23:16:36.476Z"}},{"at":"2026-11-16T23:19:04.514Z","event":{"type":"turn/start","sid":"session-ef0dafbc-f49c-454f-ba81-6c21c5df512d","ws":"Bot","turn":59,"ts":"2026-11-16T23:19:04.514Z"}},{"at":"2026-11-16T23:19:36.482Z","event":{"type":"presence","clientId":"page-cf6bac7f-12b1-4b36-8c2a-93c8fc09c20c","visible":true,"focused":true,"mountedSessionId":"session-ef0dafbc-f49c-454f-ba81-6c21c5df512d","ts":"2026-11-16T23:19:36.482Z"}},{"at":"2026-11-16T23:20:05.383Z","event":{"type":"turn/start","sid":"session-437ebd65-e70b-493a-b5d0-59cd8ede1e85","ws":"floatisle","turn":7,"ts":"2026-11-16T23:20:05.383Z"}},{"at":"2026-11-16T23:20:14.978Z","event":{"type":"turn/end","sid":"session-ef0dafbc-f49c-454f-ba81-6c21c5df512d","ws":"Bot","turn":59,"reason":"completed","ts":"2026-11-16T23:20:14.978Z"}},{"at":"2026-11-16T23:22:18.673Z","event":{"type":"turn/end","sid":"session-437ebd65-e70b-493a-b5d0-59cd8ede1e85","ws":"floatisle","turn":7,"reason":"completed","ts":"2026-11-16T23:22:18.673Z"}},{"at":"2026-11-16T23:22:18.726Z","event":{"type":"turn/start","sid":"session-ef0dafbc-f49c-454f-ba81-6c21c5df512d","ws":"Bot","turn":60,"ts":"2026-11-16T23:22:18.726Z"}},{"at":"2026-11-16T23:22:32.754Z","event":{"type":"presence","clientId":"page-cf6bac7f-12b1-4b36-8c2a-93c8fc09c20c","visible":true,"focused":false,"mountedSessionId":"session-ef0dafbc-f49c-454f-ba81-6c21c5df512d","ts":"2026-11-16T23:22:32.754Z"}},{"at":"2026-11-16T23:24:07.936Z","event":{"type":"turn/start","sid":"session-4ca07802-ca68-4992-84ce-51fb6b7b5787","ws":"通知","turn":14,"ts":"2026-11-16T23:24:07.936Z"}},{"at":"2026-11-16T23:24:19.023Z","event":{"type":"turn/end","sid":"session-ef0dafbc-f49c-454f-ba81-6c21c5df512d","ws":"Bot","turn":60,"reason":"completed","ts":"2026-11-16T23:24:19.023Z"}},{"at":"2026-11-16T23:29:21.475Z","event":{"type":"presence","clientId":"page-cf6bac7f-12b1-4b36-8c2a-93c8fc09c20
+…（截断）
+pid=53740 epoch=mwjvtuwwhd7d clients=1
+47821 ESTABLISHED 连接 0 条（短连接架构，0 条是常态，不是故障），对端 pid = (无)
+47821 TIME_WAIT：12 → 12（2 秒内增量 0；有事件在发时应该涨，全静默时 0 也正常）
+
+=== [1] 验收脚本 tools/plugin-accept.mjs ===
+RESULT 通过：新代码在跑、clients=1（clientsLive=1）、running 有 1 个会话、degraded=null、今天有 attach 日志
+EXIT 0
+plugin-accept 退出码 = 0
+
+=== [2] 五个字段实值 ===
+degraded: null
+logFile: C:\Users\LY\.dsh\task-notify\floatisle.log
+clientsLive: 1   clients=1
+clientList[].stale: 有
+pending[].clientId: 未知（无条目，无从判断）
+
+=== [3] floatisle.log 重启后新行 ===
+attach start 总行数=178，其中 pid=53740 的 1 行
+2026-11-16T23:16:03.392Z INFO attach start pid=53740 owner=true events=127.0.0.1:47821 decisions=127.0.0.1:47822 log=C:\Users\LY\.dsh\task-notify\floatisle.log
+
+=== [4] presence 真样本（/mounted） ===
+[4] 47821 listener pid = 52996，镜像 = floatisle.exe（现场重读，不沿用 [0] 的值）
+/_task-notify/mounted → http=200 {"ok":true,"ts":"2026-11-16T23:33:33.574Z","count":1,"clients":[{"clientId":"page-cf6bac7f-12b1-4b36-8c2a-93c8fc09c20c","mountedSessionId":"session-4ca07802-ca68-4992-84ce-51fb6b7b5787","visible":true,"focused":false,"reportedAt":"2026-11-16T23:33:06.474Z","receivedAt":"2026-11-16T23:33:06.476Z","ageMs":27097,"stale":false,"reports":48}]}
+真 presence 样本数 = 1（页面 client.js 自己上报的，不是脚本伪造）
+  page-cf6bac7f-12b1-4b36-8c2a-93c8fc09c20c visible=true focused=false mounted=session-4ca07802-ca68-4992-84ce-51fb6b7b5787 stale=false ageMs=27097
+
+=== [5] /jump（用 running 里的真 sid） ===
+running=["session-4ca07802-ca68-4992-84ce-51fb6b7b5787"]  用 sid=session-4ca07802-ca68-4992-84ce-51fb6b7b5787
+即将 POST /jump → 会让 GUI 切换会话、浮岛跳行（sid=session-4ca07802-ca68-4992-84ce-51fb6b7b5787）
+POST /jump {"sid":"session-4ca07802-ca68-4992-84ce-51fb6b7b5787"} → http=200 {"ok":true,"seq":6,"deliveredTo":"page-cf6bac7f-12b1-4b36-8c2a-93c8fc09c20c","deliveredAt":"2026-11-16T23:33:33.577Z","resolvedVia":"events","queued":false,"reason":"already-mounted"}
+目标会话已经在该页前台：reason=already-mounted，hub 直接计 jumpsApplied 5 → 6（这一档不需要页面回执）
+
+=== [6] 浮岛真点击（POST /jump 来自 47821 那边） ===
+当前 /status.jump.seq = 6
+
+=== [7] 挂载会话（/mounted 里 mountedSessionId 非 null） ===
+[7] 47821 listener pid = 52996，镜像 = floatisle.exe（现场重读，不沿用 [0] 的值）
+真挂载：page-cf6bac7f-12b1-4b36-8c2a-93c8fc09c20c → session-4ca07802-ca68-4992-84ce-51fb6b7b5787（visible=true focused=false）
+
+=== 结论 ===
+桥在跑（pid=53740），但有 1 项没拿到真样本：
+  - 未测 浮岛点击：没加 --wait-jump，本轮不等真点击
+EXIT 3
