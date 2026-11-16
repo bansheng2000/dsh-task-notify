@@ -713,6 +713,12 @@ INFO client attached 46720-1 ws="unknown" probe=null
   浮岛点击（等 `jump.seq` 涨）、挂载会话。它只读不写，**不会伪造 presence**；哪一项没拿到
   真样本就写「未测 + 缺什么」并给 `EXIT 3`。默认**真打** `/jump`（打之前先打印
   「即将 POST /jump → 会让 GUI 切换会话、浮岛跳行（sid=…）」），不想动界面加 `--no-jump`。
+  浮岛接收端的 pid **不写死**（它正改成 explorer 拉起常驻、pid 每次不同）：`[0]` 现场读
+  47821 的 listener pid 和镜像名（`tasklist`），`[6]` 在等 `jump.seq` 涨的窗口里每 400ms
+  采一次 47822 的连接方 pid，先采 1.2s 基线排掉周期性轮询的页面，再看新增的 pid 里有没有
+  那个 listener：命中就写「同一实例」，不命中就单列一行
+  「未测 监听者与验证对象不是同一实例」并给 `EXIT 3`，**不当作通过**。这条分支只用假 hub
+  测过（`/tmp` 端口、模拟点击），真点击仍算未测。
   两个脚本只 import Node 内置模块（`node:fs/os/path/http/child_process/url`），从
   `D:/文档/Bot/通知/src/tools/` 直接跑即可，不依赖 profile 的 `node_modules`。
   （`tools/postrestart-check.mjs` 是早期版本，只看 `recent` 字段在不在，已被上面两条取代。）

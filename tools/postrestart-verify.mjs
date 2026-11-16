@@ -48,6 +48,14 @@ function arg(name, fallback) {
 }
 const STATUS_URL = arg("status-url", "http://127.0.0.1:47822/status");
 const BASE = STATUS_URL.replace(/\/status$/, "");
+/** 决策口就是 status 所在的端口（生产 47822）；不写死，便于用假 hub 测。 */
+const DECISION_PORT = (() => {
+  try {
+    return new URL(BASE).port || "80";
+  } catch {
+    return "47822";
+  }
+})();
 const WAIT_JUMP = Number(arg("wait-jump", "0"));
 const WAIT_MOUNTED = Number(arg("wait-mounted", "0"));
 const EXPECT_RUNNING = arg("expect-running", null);
@@ -144,6 +152,35 @@ function pidOf(line) {
   return m ? m[1] : null;
 }
 
+/** 进程镜像名（不引第三方包，用系统自带的 tasklist）。读不到就 null，别猜。 */
+function imageNameOf(pid) {
+  if (!pid) return null;
+  try {
+    const out = execFileSync("tasklist", ["/FI", `PID eq ${pid}`, "/FO", "CSV", "/NH"], { encoding: "utf8", windowsHide: true });
+    const m = out.match(/^"([^"]+)"/m);
+    return m ? m[1] : null;
+  } catch {
+    return null;
+  }
+}
+
+/** 47822 上出现过的连接方 pid（点击、页面轮询都会连它），排除宿主自己。 */
+function decisionPeers(hostPid, port = DECISION_PORT) {
+  try {
+    const out = execFileSync("netstat", ["-ano"], { encoding: "utf8", windowsHide: true });
+    return out
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      // 只有带 pid 的 5 列行才算；TIME_WAIT 那类 4 列行没有 pid，末列是远端端口，不能当 pid 用。
+      .filter((l) => l.split(/\s+/).length === 5)
+      .filter((l) => new RegExp(`:${port}\\s`).test(l) && /ESTABLISHED|SYN_SENT/.test(l))
+      .map((l) => pidOf(l))
+      .filter((p) => p && p !== "0" && p !== String(hostPid));
+  } catch {
+    return [];
+  }
+}
+
 function fieldPresent(list, key) {
   if (!Array.isArray(list) || list.length === 0) return "未知（无条目，无从判断）";
   return list.some((one) => one && Object.prototype.hasOwnProperty.call(one, key)) ? "有" : "无";
@@ -157,8 +194,12 @@ async function main() {
   const evLines = listening(47821);
   const deLines = listening(47822);
   const evPid = evLines.length ? pidOf(evLines[0]) : null;
+  const evImage = imageNameOf(evPid);
   console.log(`47821 LISTENING: ${evLines.length ? evLines.join(" | ") : "（无人在听：浮岛接收端未起，或端口空）"}`);
-  console.log(`47821 listener pid = ${evPid ?? "(无)"}（这一行就是浮岛接收端；下面 [5]/[6] 的事件都发给它）`);
+  console.log(`47821 listener pid = ${evPid ?? "(无)"}，镜像 = ${evImage ?? "(读不到)"}（这一行就是浮岛接收端；下面 [5]/[6] 的事件都发给它；pid 每次现场读，不写死）`);
+  if (evPid && evImage && !/^floatisle/i.test(evImage)) {
+    console.log(`⚠ 47821 的监听者镜像不是 floatisle.exe（是 ${evImage}），可能被别的进程占了`);
+  }
   console.log(`47822 LISTENING: ${deLines.length ? deLines.join(" | ") : "（无人在听）"}`);
 
   const first = await getJson(STATUS_URL);
@@ -317,14 +358,39 @@ async function main() {
   if (WAIT_JUMP > 0) {
     const deadline = Date.now() + WAIT_JUMP * 1000;
     let seq = seq0;
+    // 先采 1.2s 基线：GUI 页面会周期轮询 /status、/_task-notify/mounted，那些 pid 不是点击方，
+    // 不排除它们会把「浏览器」误判成「点击来源」。
+    const baseline = new Set();
+    const baseUntil = Date.now() + 1200;
+    while (Date.now() < baseUntil) {
+      for (const p of decisionPeers(st.pid)) baseline.add(p);
+      await sleep(300);
+    }
+    if (baseline.size) console.log(`基线（等待开始前就连着 47822 的 pid，不算点击方）= ${[...baseline].join(",")}`);
+    const clicked = new Set();
+    // 一边等 seq 涨，一边每 400ms 采一次 47822 上的连接方 pid（点击那次 POST 很短，靠密集采样抓）。
     while (Date.now() < deadline) {
-      await sleep(2000);
+      for (const p of decisionPeers(st.pid)) if (!baseline.has(p)) clicked.add(p);
       seq = Number((await getJson(STATUS_URL)).json?.jump?.seq ?? seq);
       if (seq > seq0) break;
+      await sleep(400);
     }
+    for (const p of decisionPeers(st.pid)) if (!baseline.has(p)) clicked.add(p);
     if (seq > seq0) {
       const s3 = await getJson(STATUS_URL);
       console.log(`收到真点击：jump.seq ${seq0} → ${seq}，jump=${JSON.stringify(s3.json?.jump)}`);
+      const peerList = [...clicked];
+      console.log(`点击来源 pid（47822 上新增的连接方，已排除宿主 ${st.pid} 与基线）= ${peerList.length ? peerList.join(",") : "(没抓到)"}`);
+      if (!evPid) {
+        note("监听者一致性", "47821 没有 listener，无法核对「点击的实例」与「收事件的实例」是不是同一个");
+      } else if (peerList.includes(evPid)) {
+        console.log(`一致性：点击来源 pid=${evPid} 与 47821 监听者 pid=${evPid}（${evImage ?? "镜像未知"}）相同 = 同一实例`);
+      } else if (peerList.length) {
+        console.log(`⚠ 不一致：点击来源 pid=${peerList.join(",")}，47821 监听者 pid=${evPid}（${evImage ?? "镜像未知"}）`);
+        note("监听者与验证对象不是同一实例", `点击来自 pid=${peerList.join(",")}，而收事件的监听者是 pid=${evPid}`);
+      } else {
+        note("监听者一致性", `抓不到点击来源 pid（采样窗口内没看到连 47822 的新进程），无法证明点击方就是 47821 的监听者 pid=${evPid}`);
+      }
     } else {
       note("浮岛点击", `--wait-jump ${WAIT_JUMP}s 内 jump.seq 没涨（缺：人在浮岛上点一次任务行）`);
     }
