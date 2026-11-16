@@ -490,6 +490,7 @@ curl -s http://127.0.0.1:47822/status | head -c 400
 1b. **目标已经在某页前台**（`mountedSessionId === sid` 且 visible/focused）：直接判 `reason:"already-mounted"`、回 `deliveredTo`、写 `jump.lastAckAt`、`jumpsApplied += 1`，**不排队**。2026-11-17 的 bug 就是漏了这一档：唯一在线页面正好挂着目标会话 → 候选被 `!== sid` 过滤成空 → 进队列 → 认领方用同一个条件 → 30 秒 TTL 后静默置空，`jumps=3 jumpsQueued=3 jumpsApplied=0`。
 1c. **队列 TTL 到期**（默认 30 秒，`TASK_NOTIFY_JUMP_TTL_MS` 可覆盖）不再只是把 `sid` 置空：`/status.jump.lastExpired` 记结构化 `{seq,sid,targetClientId,at,expiredAt,ttlMs}`，同时 `jump.lastReason:"expired"`、`stats.jumpsExpired += 1`、日志一行 `jump sid=… seq=… expired reason=no-claim ttlMs=…`。
 1d. **岛上的落点（0.13.2）**：投递成功（`delivered` / `already-mounted` / 页面认领 `queued-claim`）后再向浮岛 `POST http://<eventHost>:47821/jump`，body **只有** `{"sid":…}`；回包归一成 `/status.jump.island = {sid,source,at,ok,status,found,scrolled,row,reason,ms}`（`source` ∈ `delivered|already-mounted|queued-claim`，`reason` 取岛自己的词，如 `ok`/`not-listed`，不可达是 `unreachable`，超时 1500ms）。
+   `stats.islandJumpsAttempted` 只数**我们出站打到 47821 的次数**，入站 `/jump` 一律不碰它：岛上「这个会话已经在前台」时它自己短路、不回 HTTP，所以我们只能看到自己那次 POST 的应答（`reason` 取岛的词，如 `already-open`，此时 `found/scrolled/row` 记 `null`，不编 `false`）。
    **岛上这一跳是加分项，不是投递的前提**：47821 不可达、超时、回 4xx/5xx 或 `found:false` 时，`/jump` 自己的回包仍是 `ok:true`（浏览器已经 ack），只在 `island.ok=false` + `reason` 里如实记；`stats.islandJumpsAttempted/islandJumpsOk/islandJumpsFailed` 单独计数，不混进 `jumpsApplied`。
    实测边界：岛对**它自己列表里没有的行**回 `{"found":false,"reason":"not-listed","ok":true}`，此时 `island.ok` 仍为 `true`（岛正常回答了）；`row` 只在岛已有该行时有值（形如 `dsh:session-…`）。
 

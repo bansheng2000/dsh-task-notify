@@ -1,0 +1,9 @@
+== 真浮岛转发断言 ==
+sid = session-ef0dafbc-f49c-454f-ba81-6c21c5df512d
+47821（浮岛）/ 47832（本 hub）
+浮岛 /status → http=200 {"port":47821,"listening":true,"error":null,"presence":{"clientId":"page-cf6bac7f-12b1-4b36-8c2a-93c8fc09c20c","visible":true,"focused":true,"mountedSessionId":"session-ef0dafbc-f49c-454f-ba81-6c21c5df512d","reportedAt":"2026-11-16T23:52:06.475Z"},"presences":7,"lastPresenceAtMs":1794873126477,"even
+presence → {"ok":true,"clientId":"page-real-row","receivedAt":"2026-11-16T23:54:15.692Z"}
+POST /jump {"sid":"session-ef0dafbc-f49c-454f-ba81-6c21c5df512d"} → {"ok":true,"seq":1,"deliveredTo":"page-real-row","deliveredAt":"2026-11-16T23:54:15.699Z","resolvedVia":"sessions","queued":false,"reason":"already-mounted"}
+/status.jump.island = {"sid":"session-ef0dafbc-f49c-454f-ba81-6c21c5df512d","source":"already-mounted","at":"2026-11-16T23:54:15.709Z","ok":true,"status":200,"found":true,"scrolled":true,"row":"dsh:session-ef0dafbc-f49c-454f-ba81-6c21c5df512d","reason":"ok","ms":6}
+/status.stats = {"attempted":1,"jumpsApplied":1}
+PASS 转发拿到真落点：found=true scrolled=true row=dsh:session-ef0dafbc-f49c-454f-ba81-6c21c5df512d status=200 ms=6

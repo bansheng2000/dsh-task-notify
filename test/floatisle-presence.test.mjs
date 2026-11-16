@@ -381,6 +381,7 @@ test("转发 47821：真浮岛回 ok → /status.jump.island 记 found/scrolled/
   assert.equal(delivered.body.reason, "already-mounted");
   const islandView = await waitIsland((one) => one !== null && one.sid === "session-1");
   assert.equal(islandView.ok, true, JSON.stringify(islandView));
+  assert.equal(islandView.status, 200);
   assert.equal(islandView.found, true);
   assert.equal(islandView.scrolled, true);
   assert.equal(islandView.reason, "ok");
@@ -405,6 +406,23 @@ test("转发 47821：浮岛回 found:false（not-listed）→ 投递仍成功，
   assert.equal(islandView.found, false);
   assert.equal(islandView.scrolled, false);
   assert.equal(islandView.row, null);
+});
+
+test("转发 47821：岛回 already-open（没 found/scrolled/row）→ 照实记 null，不崩、不混进 jumpsApplied", async () => {
+  islandJumpReply = { status: 200, body: { ok: true, reason: "already-open" } };
+  await presence({ clientId: "page-b", visible: false, focused: false, mountedSessionId: "session-other" });
+  const before = (await readJson("GET", "/status")).body.stats.jumpsApplied;
+  const delivered = await jump({ sid: "session-1" });
+  assert.equal(delivered.body.reason, "already-mounted");
+  const islandView = await waitIsland((one) => one !== null && one.reason === "already-open");
+  assert.equal(islandView.ok, true, "岛短路也算正常回答");
+  assert.equal(islandView.status, 200);
+  assert.equal(islandView.found, null, "岛没给 found 就记 null，不要编 false");
+  assert.equal(islandView.scrolled, null);
+  assert.equal(islandView.row, null);
+  const after = (await readJson("GET", "/status")).body.stats;
+  assert.equal(after.jumpsApplied, before + 1, "already-mounted 自己 +1，岛的回包不该再加");
+  assert.equal(after.islandJumpsAttempted >= 1, true);
 });
 
 test("转发 47821：浮岛回 500 → 投递仍成功，island.ok=false + reason", async () => {

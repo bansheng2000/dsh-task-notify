@@ -1,0 +1,8 @@
+2026-11-16T23:54:15.367Z INFO attach start pid=51388 owner=true events=127.0.0.1:47821 decisions=127.0.0.1:47832 log=D:\文档\Bot\通知\src\work\e2e\verify-island-forward\floatisle.log
+2026-11-16T23:54:15.381Z INFO client attached 51388-1 ws="" probe=null probeError=null clients=1 pid=51388
+2026-11-16T23:54:15.385Z INFO listening on http://127.0.0.1:47832 (pid 51388)
+2026-11-16T23:54:15.693Z INFO presence page-real-row visible=true focused=true mounted=session-ef0dafbc-f49c-454f-ba81-6c21c5df512d pid 51388
+2026-11-16T23:54:15.696Z INFO jump sid=session-ef0dafbc-f49c-454f-ba81-6c21c5df512d already mounted on page-real-row seq=1 reason=already-mounted applied=1 pid 51388
+2026-11-16T23:54:15.709Z INFO island jump sid=session-ef0dafbc-f49c-454f-ba81-6c21c5df512d source=already-mounted ok=true found=true scrolled=true reason=ok ms=6 pid 51388
+2026-11-16T23:54:15.829Z INFO client disposed 51388-1 remaining=0 pid=51388
+2026-11-16T23:54:15.830Z INFO hub shut down (last client left) pid=51388
