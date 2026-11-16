@@ -164,6 +164,19 @@ INFO  listening on http://127.0.0.1:47826
 这条要作为第 4 个问题提交给 DSH 侧：`plugin_manager set_plugin(false)` 是否会卸载插件、是否会调用插件的
 `dispose`？如果不卸载，官方的「改完代码怎么生效」是什么（是否需要显式 unload API）？
 
+### 4.4 泄漏的 client 要用 `clientsLive` 读（2026-11-16，`clientStaleAfterMs`）
+
+§4.3 的泄漏会让 `clients` 一路涨（每次关再开 +1），这个数因此不能当「桥活着」的证据。现在的口径：
+
+- 每份 client 记 `lastActivityAt` / `events` / `sids`（`turn/start` 加、`turn/end` 减）；
+- `stale` = 超过 `clientStaleAfterMs`（默认 10 分钟）没有任何事件，且它手上没有正在跑的会话；
+- `/status` 同时报 `clients` 与 `clientsLive`，每条带 `stale`；`clientList` 最多 16 条，超出带 `clientListOverflow: true` 并写一行 WARN；
+- **stale 不参与仲裁**：`pending` 里那条仍按 token 生效，`/decision` 照样答得掉（`test/floatisle-stale.test.mjs` 第 3 条：票由 stale 那份提出、仍答成 `allowed-once`）。`pending[].clientId` 只用于排查是哪份提的。
+
+`/status` 与 `stale` 单测：`test/floatisle-stale.test.mjs`（4 条，全过）。真机在 0.12.2 旧 hub 上只能看到 `clients=4`、没有 `clientsLive`（旧代码），重启或孤儿自愈后才会有新字段。
+
+**仍未测**（写清楚，不推断）：在真宿主 4 份 client 都在的情况下，来一个真审批、看 `pending` 是否非空、`/decision` 是否命中——需要桌面上出现一次真实审批（当前会话预设是 `danger-full-access`，审批根本不进 waterfall）。已有的是：①真 DSH 单实例里 approval → `pending` 非空 → `/decision` 命中（`work/e2e/hub1.jsonl`）；②同进程 4 份 fake-ctx 实例共享 hub 时，B 份提的审批被唯一端口的 `/decision` 答成 `allowed-once`（`test/floatisle-singleton.test.mjs`）。等真审批出现时，用 `curl 127.0.0.1:47822/status` 看 `pending[0].clientId` 与该条 `clientList[].stale`，即可给这条定案。
+
 ## 5. 要 DSH 侧回答的问题（报障模板）
 
 1. `dsh-task-notify` 这样的 profile 插件，在一个宿主进程里是否会被**按 workspace / 按会话 / 按 agent** 多次 `apply()`？

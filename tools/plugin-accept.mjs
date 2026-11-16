@@ -11,7 +11,8 @@
  *
  * 五项，逐项给结论：
  *   1) version  —— /status 有没有 `degraded` / `logFile`（没有 = 这个进程里跑的还是旧代码）
- *   2) clients  —— clients 实际数 + clientList 全量（id/since/ws/probe/probeError）+ 按 ws / probe 分组
+ *   2) clients  —— clients 实际数 + clientsLive（还活着的那几份）+ clientList 全量
+ *                  （id/since/ws/probe/probeError/lastActivityAt/stale/events/runningSids）+ 按 ws / probe 分组
  *   3) running  —— 必须非空（**但刚 attach 的 30 秒内不算错**，见 PRECHECK_GRACE_MS）
  *   4) degraded —— 必须 null
  *   5) log      —— floatisle.log 存在，且**今天**有 `client attached` 行（原文）
@@ -111,28 +112,50 @@ if (!hasDegraded || !hasLogFile) failures.push("version：进程里还是旧代�
 
 // ── 2. clients ────────────────────────────────────────────────────────────────
 console.log("[2/5] clients");
-console.log(`  clients: ${clientCount}`);
+const hasLive = Object.prototype.hasOwnProperty.call(status, "clientsLive");
+const liveCount = hasLive ? Number(status.clientsLive) : clientCount;
+console.log(`  clients: ${clientCount}${hasLive ? `（其中活着 clientsLive=${liveCount}）` : "（旧代码没有 clientsLive，按全部算活）"}`);
+if (status.clientListOverflow === true) {
+  console.log(`  clientListOverflow: true（超过 16 条，只列前 16 条；clients=${clientCount}）`);
+}
 if (clients.length === 0) {
   console.log("  clientList: （空）");
 } else {
   console.log("  clientList:");
   for (const client of clients) {
+    const flags = [];
+    if (client.stale === true) flags.push("stale");
+    if (Number.isFinite(client.events)) flags.push(`events=${client.events}`);
+    if (Array.isArray(client.runningSids) && client.runningSids.length > 0) flags.push(`runningSids=${client.runningSids.length}`);
     console.log(
       `    - id=${client.id ?? "?"} since=${client.since ?? "?"} ws=${JSON.stringify(client.ws ?? "")}` +
-        ` probe=${JSON.stringify(client.probe ?? null)} probeError=${JSON.stringify(client.probeError ?? null)}`,
+        ` probe=${JSON.stringify(client.probe ?? null)} probeError=${JSON.stringify(client.probeError ?? null)}` +
+        ` lastActivity=${client.lastActivityAt ?? "?"}${flags.length > 0 ? ` ${flags.join(" ")}` : ""}`,
     );
   }
   const byWs = groupBy(clients, (one) => JSON.stringify(one.ws ?? ""));
   console.log(`  按 ws 分组: ${byWs.map(([ws, n]) => `${ws} × ${n}`).join(" | ")}`);
   const byProbe = groupBy(clients, (one) => JSON.stringify(one.probe ?? null));
   console.log(`  按 probe 分组: ${byProbe.map(([probe, n]) => `${probe} × ${n}`).join(" | ")}`);
+  const staleCount = clients.filter((one) => one.stale === true).length;
+  if (staleCount > 0) console.log(`  其中 stale: ${staleCount} 条（死订阅，只标注、不参与仲裁）`);
   if (clientCount > 1) {
     console.log(`  注：clients=${clientCount}。实测（2026-11-16）每次 plugin_manager set_plugin 关再开都会 +1，`);
     console.log("      因为宿主 disable 时没调插件的 dispose（日志里没有 `client disposed`）。功能上事件已去重、");
-    console.log("      审批共享同一张票，所以不致命；但这是泄漏，重启可回到 1。");
+    console.log("      审批共享同一张票，所以不致命；但这是泄漏，重启可回到 1。判定看 clientsLive 而不是 clients。");
   }
 }
-if (clientCount === 0) failures.push("clients：clients=0，这个进程里没有任何插件实例挂在这套桥上");
+// 判据用 clientsLive：泄漏出来的死订阅会让 clients 一直涨，但它证明不了桥还活着。
+if (hasLive && liveCount === 0) {
+  if (running.length > 0) {
+    failures.push(`clients：clientsLive=0 但 running 里有 ${running.length} 个会话 —— 桥没人在收事件`);
+  } else {
+    console.log(`  注：clientsLive=0、clients=${clientCount}，但当前没有任何会话在跑。`);
+    console.log("      空闲超过 clientStaleAfterMs（默认 10 分钟）后 stale 全真属预期；起一个回合再看。");
+  }
+} else if (!hasLive && clientCount === 0) {
+  failures.push("clients：clients=0，这个进程里没有任何插件实例挂在这套桥上");
+}
 
 // ── 3. running ────────────────────────────────────────────────────────────────
 console.log("[3/5] running");
@@ -226,7 +249,15 @@ console.log("      不要把 heartbeatsSent 当判据；只看 eventsAttempted /
 // ── 结论 ──────────────────────────────────────────────────────────────────────
 console.log("");
 if (failures.length === 0) {
-  console.log("RESULT 通过：新代码在跑、clients≥1、running 非空、degraded=null、今天有 attach 日志");
+  const runningNote = running.length > 0
+    ? `running 有 ${running.length} 个会话`
+    : fresh
+      ? `running 空（刚 attach ${Math.round((attachedMs ?? 0) / 1000)}s，宽限期内）`
+      : "running 空（当前没有回合在跑）";
+  console.log(
+    `RESULT 通过：新代码在跑、clients=${clientCount}${hasLive ? `（clientsLive=${liveCount}）` : ""}、` +
+      `${runningNote}、degraded=null、今天有 attach 日志`,
+  );
   console.log("EXIT 0");
   process.exit(0);
 }

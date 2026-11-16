@@ -454,7 +454,7 @@ config:
 | --- | --- | --- |
 | `POST /jump` | `{"sid"}` | `{"ok":true,"seq"}` / `{"ok":false,"error":"unknown-sid"\|"internal","message"}` |
 | `POST /decision` | `{"sid","decision":"allow"\|"deny","token"}` | `{"ok":true,"outcome"}` / `{"ok":false,"error":"stale"\|"not-pending"\|"unknown-sid"\|"internal","message"}` |
-| `GET /status` | — | `{running, pending, recent, clients, clientList, pid, epoch, degraded, logFile, stats}`，排障用 |
+| `GET /status` | — | `{running, pending, recent, clients, clientsLive, clientList, clientListOverflow, pid, epoch, degraded, logFile, stats}`，排障用 |
 
 `stats` 的计数口径（别混用；2026-11-15 因为「心跳在涨」被误读成「桥在正常送」，所以拆开了）：
 
@@ -484,7 +484,18 @@ config:
 `workspaceName` / `onJump` 这类与 fiber 相关的东西仍按 client 各自保留；`pending` 是共享的，
 所以任何一份实例提出的审批，都能被唯一那个 47822 答掉。
 
-`/status` 新增 `clientList`：每份实例一条 `{id, since, ws, probe, probeError}`（`probe` 是 `ctx.fiber.id` / `ctx.scope.id` / `ctx.id` 里能拿到的字符串；某个 getter 读不了时记在 `probeError`，`probe` 只留能读到的）。桌面宿主实测有 4 份实例，**它们的出现原因在重启前没有定论**（见已知限制），所以要能一眼看出这 4 条是「4 个不同 workspace」还是「同一份被挂了 4 次」。
+`/status` 新增 `clientList`：每份实例一条 `{id, since, ws, probe, probeError, lastActivityAt, events, sids, runningSids, stale}`（`probe` 是 `ctx.fiber.id` / `ctx.scope.id` / `ctx.id` 里能拿到的字符串；某个 getter 读不了时记在 `probeError`，`probe` 只留能读到的）。桌面宿主实测有 4 份实例，**它们的出现原因在重启前没有定论**（见已知限制），所以要能一眼看出这 4 条是「4 个不同 workspace」还是「同一份被挂了 4 次」。
+
+### `clients` 会因泄漏变大：用 `clientsLive` 和 `stale` 读它（2026-11-16）
+
+关再开一次就多一份 client（宿主 disable 不调 `dispose`），所以 `clients` 只会涨、证明不了桥还活着。为此每份 client 都记「最近一次真收到事件的时刻」：
+
+- **`stale` 的判据**：超过 `clientStaleAfterMs`（默认 10 分钟，配置项，也可写进 `config.floatisle`）没有任何事件，**且**它手上的 `sids` 里没有正在 `running` 的会话。`attach` 本身算第一次活动，所以刚挂上的实例不会被误判。
+- `/status` 同时报 `clients`（总数）与 `clientsLive`（`stale === false` 的条数）；每条的 `lastActivityAt` / `events` / `runningSids` 都能看。
+- **`stale` 只标注，不参与仲裁**：票只认 token，`pending` 里那一条由哪份实例提的只看 `clientId`；stale 那份提的票照样能被 `/decision` 答掉（`test/floatisle-stale.test.mjs` 钉住这条）。
+- 每次有新 client 变 stale，固定日志会写一行 `client stale id=… since=… lastActivity=… events=…`，只写一次、恢复活动后重置。
+- `clientList` 最多列 16 条；超过时 `/status` 带 `clientListOverflow: true`，日志写 `clientList overflow: clients=N > 16`（只 warn 一次）。
+- **注意**：空闲超过 10 分钟且没有任何会话在跑时，`clientsLive` 归 0 是预期的（不是桥坏了）。`tools/plugin-accept.mjs` 因此只在「`clientsLive=0` 但 `running` 非空」时判失败。
 
 `dispose` 只有 **client 数为 0** 时才真的拆桥并关端口 —— 桌面宿主按会话/按 agent 卸载实例时，
 不能让第一条卸载把整条桥带走。`test/floatisle-singleton.test.mjs` 用「同进程 attach 两次」覆盖了这四条。
@@ -522,10 +533,11 @@ node tools/plugin-accept.mjs            # 五项一次出：version / clients(+�
 node tools/plugin-accept.mjs --expect-running <sid>
 ```
 
-它会打 `degraded`/`logFile` 在不在（判新代码）、`clientList` 全量（`id/since/ws/probe/probeError`
-一个不省）+ 按 `ws`/`probe` 分组（用来给「4 份 apply」定案）、`running` 全文、`degraded` 必须 `null`、
-以及 `floatisle.log` 今天有没有 `client attached` 行（打印原文）。退出码：`0` 通过 / `2` 端口不通 /
-`5` running 空 / `6` clients=0 或 degraded 非空 / `7` 日志缺失或今天没有 attach 行。
+它会打 `degraded`/`logFile` 在不在（判新代码）、`clients` 与 `clientsLive`（判桥还在收事件）、`clientList` 全量
+（`id/since/ws/probe/probeError/lastActivityAt/stale/events/runningSids` 一个不省）+ 按 `ws`/`probe` 分组
+（用来给「4 份 apply」定案）、`running` 全文、`degraded` 必须 `null`、
+以及 `floatisle.log` 今天有没有 `client attached` 行（打印原文，优先贴本进程 pid 那一行）。退出码：`0` 通过 / `2` 端口不通 /
+`5` running 空 / `6` clients=0（或 `clientsLive=0` 但 `running` 非空）或 degraded 非空 / `7` 日志缺失或今天没有 attach 行。
 
 两个别误判的地方：
 
