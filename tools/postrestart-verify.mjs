@@ -388,11 +388,11 @@ async function main() {
           if (applied > before) break;
         }
         if (applied > before) {
-          if (jump && jump.reason === "already-mounted") {
-          console.log(`目标会话已经在该页前台：reason=already-mounted，hub 直接计 jumpsApplied ${before} → ${applied}（这一档不需要页面回执）`);
-        } else {
-          console.log(`页面已 ack：jumpsApplied ${before} → ${applied}（真页面切了会话）`);
-        }
+          if (r.json.reason === "already-mounted") {
+            console.log(`目标会话已经在该页前台：reason=already-mounted，hub 直接计 jumpsApplied ${before} → ${applied}（这一档不需要页面回执）`);
+          } else {
+            console.log(`页面已 ack：jumpsApplied ${before} → ${applied}（真页面切了会话）`);
+          }
         } else {
           note("/jump 回执", `deliveredTo=${r.json.deliveredTo} 但 8 秒内 jumpsApplied 没涨（页面没轮询到 / openSession 失败）`);
         }
