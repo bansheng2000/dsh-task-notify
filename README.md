@@ -498,6 +498,16 @@ curl -s http://127.0.0.1:47822/status | head -c 400
 
 `sid` 的两种失败必须分开：`not-found`（DSH 确实没有这个会话）、`not-yet-seen`（问不到 DSH 的会话库，不知道有没有）——前者是用户点错了，后者是桥的问题，别混。插件没订阅到的**历史会话**会走 `ctx.sessions` 二次解析（`resolvedVia:"sessions"`），所以重启前的旧会话也能跳。
 
+#### 浮岛点一下之后，哪里能看到（排障用）
+
+两条记录面都有，但**都不写 `ledger.jsonl`**——账本只记「任务完成/失败/取消」的通知送达，不记点击、不记批准（2026-11-17 Chief 问过这个，别再去账本里找点击）：
+
+| 浮岛的动作 | 它发的请求 | `/status` 变化 | `floatisle.log` 一行 |
+| --- | --- | --- | --- |
+| 点任务行 | `POST /jump {"sid"}` | `stats.jumps+1`、`jump.seq+1`，`lastReason` / `lastDeliveredTo` / `lastAckAt`（页面回执后） | `INFO jump sid=… already mounted on page-x seq=… reason=already-mounted applied=1 pid N`；失败时 `queued seq=… (pages=1, none eligible)` 或 `seq=… expired reason=no-claim ttlMs=30000 expired=1` |
+| 点允许 / 拒绝 | `POST /decision {"sid","token","decision"}` | `stats.decisions+1`、`pending` 少一条、`recent` 里多一条 `approval/end` | `INFO decision sid=… token=… decision=allow outcome=allowed-once from=island pid N` |
+| 被拒（token 过期、会话对不上等） | 同上 | `stats.decisionErrors[哪一类]+1` | `WARN decision rejected sid=… token=… error=stale from=island pid N` |
+
 #### 页面 presence（v1）
 
 `POST /_task-notify/presence`，页面 → hub：
