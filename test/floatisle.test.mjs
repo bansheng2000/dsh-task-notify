@@ -194,29 +194,45 @@ check("下游先答也发 approval/end",
   lastEvent("approval/end").body.outcome === "rejected" && lastEvent("approval/end").body.from === "downstream",
   JSON.stringify(lastEvent("approval/end").body));
 
-// ── 8. /jump：先没客户端轮询 → ok:false；轮询过之后排队，客户端能取到 ──────────
+// ── 8. /jump：定向投递（页面 presence 决定投给谁，ack 才算切了）──────────────
 const jumpUnknown = await call("/jump", { sid: "sess-nobody" });
-check("/jump 不认识的 sid → unknown-sid", jumpUnknown.ok === false && jumpUnknown.error === "unknown-sid", JSON.stringify(jumpUnknown));
-const jumpNoClient = await call("/jump", { sid: SID });
-check("/jump 没有客户端轮询 → ok:false internal（不假装成功）",
-  jumpNoClient.ok === false && jumpNoClient.error === "internal", JSON.stringify(jumpNoClient));
+check("/jump 不认识的 sid → not-yet-seen（问不到 ctx.sessions，不许说 not-found）",
+  jumpUnknown.ok === false && jumpUnknown.error === "not-yet-seen", JSON.stringify(jumpUnknown));
+const jumpNoPage = await call("/jump", { sid: SID });
+check("/jump 没有页面 presence → no-page（不假装成功）",
+  jumpNoPage.ok === false && jumpNoPage.error === "no-page" && jumpNoPage.deliveredTo === null, JSON.stringify(jumpNoPage));
 
-const getJump = () => new Promise((resolve, reject) => {
+const getJump = (clientId = "") => new Promise((resolve, reject) => {
   if (jumpRoute === null) {
     reject(new Error("jump route not registered"));
     return;
   }
   const res = { writeHead() {}, end(text) { resolve(JSON.parse(text)); } };
-  jumpRoute({ socket: { remoteAddress: "127.0.0.1" }, method: "GET", url: "/_task-notify/jump?since=0" }, res);
+  jumpRoute(
+    {
+      socket: { remoteAddress: "127.0.0.1" },
+      method: "GET",
+      url: `/_task-notify/jump?clientId=${encodeURIComponent(clientId)}`,
+    },
+    res,
+  );
 });
-const firstPoll = await getJump();
-check("跳转队列空的时侯回 sid:null", firstPoll.ok === true && firstPoll.sid === null && firstPoll.seq === 0, JSON.stringify(firstPoll));
+const reported = await call("/_task-notify/presence", {
+  clientId: "page-test",
+  visible: true,
+  focused: true,
+  mountedSessionId: null,
+});
+check("presence 上报成功", reported.ok === true && reported.clientId === "page-test", JSON.stringify(reported));
 const jumpQueued = await call("/jump", { sid: SID });
-check("客户端在线后 /jump 排队成功", jumpQueued.ok === true && jumpQueued.seq === 1, JSON.stringify(jumpQueued));
-const consumed = await getJump();
-check("客户端能取到待跳 sid", consumed.sid === SID && consumed.seq === 1, JSON.stringify(consumed));
-const secondPoll = await getJump();
-check("取到之后仍然回同一个 sid（客户端按 seq 幂等）", secondPoll.sid === SID && secondPoll.seq === 1, JSON.stringify(secondPoll));
+check("/jump 有可见页面 → 定向投递到那一页",
+  jumpQueued.ok === true && jumpQueued.deliveredTo === "page-test" && jumpQueued.queued === false, JSON.stringify(jumpQueued));
+const consumed = await getJump("page-test");
+check("目标页能取到待跳 sid", consumed.sid === SID && consumed.forYou === true, JSON.stringify(consumed));
+const otherPage = await getJump("page-other");
+check("非目标页拿到 sid:null / forYou:false", otherPage.sid === null && otherPage.forYou === false, JSON.stringify(otherPage));
+const acked = await call("/_task-notify/jump-ack", { clientId: "page-test", seq: consumed.seq, sid: SID });
+check("ack 之后 jumpsApplied=1", acked.ok === true && acked.jumpsApplied === 1, JSON.stringify(acked));
 
 // ── 9. abort：用户取消 → 岛那行也要收 ───────────────────────────────────────
 const controller = new AbortController();

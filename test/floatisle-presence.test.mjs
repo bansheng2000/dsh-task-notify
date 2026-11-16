@@ -1,0 +1,269 @@
+/**
+ * 浮岛 F2 的硬要求（2026-11-16，Chief 转述）：
+ *   「点了没跳」不许再靠 `ok:true` 猜 —— 服务端必须知道**该投给哪一页**，
+ *   并且能证明「真切了」。
+ *
+ * 这里钉住五件事：
+ *   1) presence 上报 → `GET /_task-notify/mounted` 每页一条，永不合并；
+ *   2) 定向投递：visible 优先（focused 更优），非目标页面轮询拿到 `forYou:false`、`sid:null`；
+ *   3) 目标页 `jump-ack` 之后 `jumpsApplied` 才 +1（`deliveredTo` 不是「切了」）；
+ *   4) 没有任何页面 → `error:"no-page"`，不许回假 ok；
+ *   5) sid 的两种失败分开：`not-found`（DSH 真没有）/ `not-yet-seen`（问不到 DSH）；
+ *      历史会话走 `ctx.sessions` 也能跳（`resolvedVia:"sessions"`）。
+ */
+import { test, after } from "node:test";
+import assert from "node:assert/strict";
+import http from "node:http";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+const LOG_FILE = path.join(os.tmpdir(), `floatisle-presence-${process.pid}.log`);
+process.env.TASK_NOTIFY_FLOATISLE_LOG = LOG_FILE;
+fs.rmSync(LOG_FILE, { force: true });
+
+const { attachFloatisle } = await import("../lib/floatisle.js");
+
+const EVENT_PORT = 47981;
+const DECISION_PORT = 47982;
+const HISTORY_SID = "session-history-only";
+const BROKEN_SID = "session-store-throws";
+
+const received = [];
+const island = http.createServer((req, res) => {
+  const chunks = [];
+  req.on("data", (chunk) => chunks.push(chunk));
+  req.on("end", () => {
+    try {
+      received.push(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+    } catch {
+      /* 坏包忽略 */
+    }
+    res.writeHead(204);
+    res.end();
+  });
+});
+await new Promise((resolve) => island.listen(EVENT_PORT, "127.0.0.1", resolve));
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** 会话库替身：历史会话（插件没订阅到）在，其它一律「没有」。 */
+function fakeStore() {
+  return {
+    get(id) {
+      if (id === BROKEN_SID) throw new Error("store exploded");
+      return id === HISTORY_SID ? { id } : undefined;
+    },
+    list() {
+      return [{ id: HISTORY_SID }];
+    },
+  };
+}
+
+function fakeCtx() {
+  const listeners = new Map();
+  const store = fakeStore();
+  return {
+    logger: { info() {}, warn() {}, debug() {}, error() {} },
+    listeners,
+    on(name, fn) {
+      if (!listeners.has(name)) listeners.set(name, []);
+      listeners.get(name).push(fn);
+    },
+    inject() {},
+    get(name) {
+      if (name === "sessions") return store;
+      return undefined;
+    },
+  };
+}
+
+const ctx = fakeCtx();
+
+function readJson(method, urlPath, body) {
+  const text = body === undefined ? null : JSON.stringify(body);
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        host: "127.0.0.1",
+        port: DECISION_PORT,
+        path: urlPath,
+        method,
+        timeout: 3000,
+        ...(text === null ? {} : { headers: { "content-type": "application/json", "content-length": Buffer.byteLength(text) } }),
+      },
+      (res) => {
+        const chunks = [];
+        res.on("data", (chunk) => chunks.push(chunk));
+        res.on("end", () => {
+          try {
+            resolve({ status: res.statusCode, body: JSON.parse(Buffer.concat(chunks).toString("utf8")) });
+          } catch (error) {
+            reject(error);
+          }
+        });
+      },
+    );
+    req.on("error", reject);
+    if (text !== null) req.write(text);
+    req.end();
+  });
+}
+
+const presence = (body) => readJson("POST", "/_task-notify/presence", body);
+const mounted = () => readJson("GET", "/_task-notify/mounted");
+const jump = (body) => readJson("POST", "/jump", body);
+const poll = (clientId) => readJson("GET", `/_task-notify/jump?clientId=${encodeURIComponent(clientId)}`);
+const ack = (body) => readJson("POST", "/_task-notify/jump-ack", body);
+
+/** 让 hub 认识 session-1（模拟一次真 turn/start，这样 knownSids 里才有它）。 */
+function startTurn(sid) {
+  const handlers = ctx.listeners.get("session/event") ?? [];
+  for (const handler of handlers) handler({ header: { id: sid, cwd: "D:/文档/Bot" } }, { type: "turn/start", data: { turn: 1 } });
+}
+
+const bridge = attachFloatisle({
+  ctx,
+  config: {
+    floatisle: {
+      enabled: true,
+      eventHost: "127.0.0.1",
+      eventPort: EVENT_PORT,
+      decisionHost: "127.0.0.1",
+      decisionPort: DECISION_PORT,
+      heartbeatMs: 60_000,
+      clientStaleAfterMs: 600_000,
+    },
+  },
+});
+await sleep(120);
+// 真宿主里 sid 总是先由一次 turn/start 进 knownSids；这里手动补上，后面才测得到 jump。
+startTurn("session-1");
+
+after(async () => {
+  bridge.dispose();
+  await new Promise((resolve) => island.close(resolve));
+  fs.rmSync(LOG_FILE, { force: true });
+});
+
+test("没有任何页面时 → no-page，不许回假 ok", async () => {
+  const result = await jump({ sid: "session-1" });
+  assert.equal(result.body.ok, false, JSON.stringify(result.body));
+  assert.equal(result.body.error, "no-page");
+  assert.equal(result.body.deliveredTo, null);
+});
+
+test("presence 上报：每一页一条，不合并；挂载为 null 也算一条", async () => {
+  const a = await presence({ clientId: "page-a", visible: true, focused: true, mountedSessionId: "session-1", reportedAt: "2026-11-16T15:00:00.000Z" });
+  assert.equal(a.body.ok, true, JSON.stringify(a.body));
+  const b = await presence({ clientId: "page-b", visible: false, focused: false, mountedSessionId: null });
+  assert.equal(b.body.ok, true, JSON.stringify(b.body));
+
+  const view = await mounted();
+  assert.equal(view.body.ok, true);
+  assert.equal(view.body.count, 2, JSON.stringify(view.body));
+  assert.ok(Array.isArray(view.body.clients));
+  const byId = new Map(view.body.clients.map((one) => [one.clientId, one]));
+  assert.equal(byId.get("page-a").mountedSessionId, "session-1");
+  assert.equal(byId.get("page-b").mountedSessionId, null);
+  assert.equal(byId.get("page-b").visible, false);
+  assert.equal(byId.get("page-a").stale, false);
+});
+
+test("presence 只接受合法形状：脏 key 一律拒", async () => {
+  assert.equal((await presence({ clientId: "", visible: true, focused: true, mountedSessionId: null })).body.ok, false);
+  assert.equal((await presence({ clientId: "page-x", visible: "yes", focused: true, mountedSessionId: null })).body.ok, false);
+  assert.equal((await presence({ clientId: "page-x", visible: true, focused: true, mountedSessionId: 42 })).body.ok, false);
+});
+
+test("presence 变化才进 /event（周期上报不刷屏）", async () => {
+  const before = received.filter((one) => one.type === "presence").length;
+  await presence({ clientId: "page-a", visible: true, focused: true, mountedSessionId: "session-1" });
+  await presence({ clientId: "page-a", visible: true, focused: true, mountedSessionId: "session-1" });
+  await sleep(80);
+  const after1 = received.filter((one) => one.type === "presence").length;
+  assert.equal(after1, before, "内容没变就不该再发 presence 事件");
+  await presence({ clientId: "page-a", visible: false, focused: false, mountedSessionId: "session-1" });
+  await sleep(80);
+  const after2 = received.filter((one) => one.type === "presence").length;
+  assert.equal(after2, before + 1, "变了要发一条");
+});
+
+test("定向投递：跳转只投给可见那页，非目标页面拿到 forYou:false", async () => {
+  await presence({ clientId: "page-a", visible: true, focused: true, mountedSessionId: "session-other" });
+  await presence({ clientId: "page-b", visible: true, focused: false, mountedSessionId: null });
+  // 让 page-b 重新变最新，证明「选的是 visible+focused，不是最新」
+  await presence({ clientId: "page-a", visible: true, focused: true, mountedSessionId: "session-other" });
+
+  const result = await jump({ sid: "session-1" });
+  assert.equal(result.body.ok, true, JSON.stringify(result.body));
+  assert.equal(result.body.deliveredTo, "page-a", JSON.stringify(result.body));
+  assert.equal(result.body.queued, false);
+  assert.equal(result.body.resolvedVia, "events");
+
+  const other = await poll("page-b");
+  assert.equal(other.body.forYou, false);
+  assert.equal(other.body.sid, null);
+
+  const mine = await poll("page-a");
+  assert.equal(mine.body.forYou, true);
+  assert.equal(mine.body.sid, "session-1");
+  assert.equal(mine.body.seq, result.body.seq);
+
+  const applied = await ack({ clientId: "page-a", seq: mine.body.seq, sid: "session-1" });
+  assert.equal(applied.body.ok, true, JSON.stringify(applied.body));
+  assert.equal(applied.body.jumpsApplied, 1);
+
+  // 重复回执不许再 +1
+  const again = await ack({ clientId: "page-a", seq: mine.body.seq, sid: "session-1" });
+  assert.equal(again.body.ok, false);
+  assert.equal(again.body.error, "stale");
+
+  const status = await readJson("GET", "/status");
+  assert.equal(status.body.stats.jumpsApplied, 1);
+  assert.equal(status.body.jump.sid, null, "确认过就清空，别让同一页重复消费");
+});
+
+test("回执必须来自目标页：冒充别人不算", async () => {
+  await presence({ clientId: "page-a", visible: true, focused: true, mountedSessionId: "session-other" });
+  const result = await jump({ sid: "session-1" });
+  assert.equal(result.body.deliveredTo, "page-a");
+  const forged = await ack({ clientId: "page-b", seq: result.body.seq, sid: "session-1" });
+  assert.equal(forged.body.ok, false);
+  assert.equal(forged.body.error, "not-target");
+});
+
+test("没有 visible 页面就退到 focused；一个都没有才报 no-page", async () => {
+  // 全都不 visible / 不 focused
+  await presence({ clientId: "page-a", visible: false, focused: false, mountedSessionId: "session-other" });
+  await presence({ clientId: "page-b", visible: false, focused: false, mountedSessionId: null });
+  const queued = await jump({ sid: "session-1" });
+  assert.equal(queued.body.ok, true, JSON.stringify(queued.body));
+  assert.equal(queued.body.deliveredTo, null);
+  assert.equal(queued.body.queued, true, "有页面但都不合适 → 排队，不是切了");
+
+  // 只剩 focused 的一页：投它
+  await presence({ clientId: "page-a", visible: false, focused: true, mountedSessionId: "session-other" });
+  const focused = await jump({ sid: "session-1" });
+  assert.equal(focused.body.deliveredTo, "page-a", JSON.stringify(focused.body));
+});
+
+test("sid 校验：历史会话走 ctx.sessions 也能跳；真没有 vs 问不到要分开", async () => {
+  const history = await jump({ sid: HISTORY_SID });
+  assert.equal(history.body.ok, true, JSON.stringify(history.body));
+  assert.equal(history.body.resolvedVia, "sessions");
+
+  const missing = await jump({ sid: "session-really-not-here" });
+  assert.equal(missing.body.ok, false);
+  assert.equal(missing.body.error, "not-found");
+
+  const broken = await jump({ sid: BROKEN_SID });
+  assert.equal(broken.body.ok, false);
+  assert.equal(broken.body.error, "not-yet-seen");
+});
+
+test("指定一个从没上报过的 targetClientId → no-such-client", async () => {
+  const forced = await jump({ sid: "session-1", targetClientId: "page-ghost" });
+  assert.equal(forced.body.ok, false);
+  assert.equal(forced.body.error, "no-such-client");
+});

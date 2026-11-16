@@ -443,6 +443,13 @@ config:
 | `approval` | `sid, ws, tool, token, callId, reason?, displayReason?, ts` | 有工具要人批；`token` 优先取 DSH 的 `callId`，没有才自造 UUID |
 | `approval/end` | `sid, token, outcome, from, ts` | `outcome` ∈ `allowed-once` / `rejected` / `cancelled` / `unavailable`；`from` ∈ `island` / `downstream`（谁先答的） |
 | `heartbeat` | `running, ts` | 每 10 秒一次。`running` **只装真实在跑的 sid**：`turn/end` 当场摘掉，答完的审批也不会让它多留 |
+| `presence` | `clientId, visible, focused, mountedSessionId, ts` | 页面 presence **变化时**才发（15 秒一次的周期上报不进 `/event`，别把接收端刷爆）；hub 单例处理，不参与去重 |
+
+冒烟用的一条命令（浮岛接收端还没起也能验，`ok:true` 就说明格式没被拒）：
+
+```bash
+curl -s http://127.0.0.1:47822/status | head -c 400
+```
 
 浮岛 25 秒收不到心跳就隐藏任务区，所以心跳是常驻定时器（`unref`，不阻塞进程退出）。浮岛没开着时推送失败只计数，不刷屏。
 
@@ -452,9 +459,40 @@ config:
 
 | 路径 | body | 回 |
 | --- | --- | --- |
-| `POST /jump` | `{"sid"}` | `{"ok":true,"seq"}` / `{"ok":false,"error":"unknown-sid"\|"internal","message"}` |
+| `POST /jump` | `{"sid"}`；可选 `{"targetClientId"}`（测试/人工指定） | `{"ok":true,"seq","deliveredTo","deliveredAt","resolvedVia","queued"}` / `{"ok":false,"error":"no-page"\|"not-found"\|"not-yet-seen"\|"no-such-client","message"}` |
 | `POST /decision` | `{"sid","decision":"allow"\|"deny","token"}` | `{"ok":true,"outcome"}` / `{"ok":false,"error":"stale"\|"not-pending"\|"unknown-sid"\|"internal","message"}` |
-| `GET /status` | — | `{running, pending, recent, clients, clientsLive, clientList, clientListOverflow, pid, epoch, degraded, logFile, stats}`，排障用 |
+| `POST /_task-notify/presence`（别名 `/presence`） | `{"clientId","visible","focused","mountedSessionId","reportedAt"?}` | `{"ok":true,"clientId","receivedAt"}` / `{"ok":false,"error":"bad-presence","message"}` |
+| `GET /_task-notify/mounted`（别名 `/mounted`） | — | `{"ok":true,"ts","count","clients":[…]}`，每页一条、永不合并 |
+| `GET /_task-notify/jump?clientId=…` | — | `{"ok":true,"epoch","seq","sid","forYou","targetClientId"}` |
+| `POST /_task-notify/jump-ack`（别名 `/jump-ack`） | `{"clientId","seq","sid"}` | `{"ok":true,"seq","appliedAt","jumpsApplied"}` / `{"ok":false,"error":"stale"\|"not-target"\|"bad-ack"}` |
+| `GET /status` | — | `{running, pending, recent, clients, clientsLive, clientList, clientListOverflow, pid, epoch, degraded, logFile, presence, jump, stats}`，排障用 |
+
+#### `/jump` 为什么不是「回 ok 就算跳了」
+
+浮岛的 F2 硬要求是「点了没跳」不许再靠 `ok:true` 猜。所以跳转拆成三步，每一步都有可核对的字段：
+
+1. **服务端挑页**：页面每 15 秒（以及 visible/focused/挂载变化时）上报 presence。`/jump` 只投给**新鲜**（60 秒内）且 `mountedSessionId !== sid` 的页面，优先级 `visible && focused` → `visible` → `focused`，同档取最近上报的那页。响应里的 `deliveredTo` 是**投给了谁**，`queued:true` 表示「有页面但都不合适，先排队」。
+2. **页面确认自己是不是目标**：页面轮询 `GET /_task-notify/jump?clientId=…`，非目标页拿到 `forYou:false`、`sid:null`（不会误切别人的当前会话）。
+3. **真切了才计数**：页面 `openSession` 成功后才 `POST /_task-notify/jump-ack`，hub 此时才 `stats.jumpsApplied += 1`。`deliveredTo` 只证明「派给了谁」，`jumpsApplied` 才证明「页面确认切过去了」。
+
+`sid` 的两种失败必须分开：`not-found`（DSH 确实没有这个会话）、`not-yet-seen`（问不到 DSH 的会话库，不知道有没有）——前者是用户点错了，后者是桥的问题，别混。插件没订阅到的**历史会话**会走 `ctx.sessions` 二次解析（`resolvedVia:"sessions"`），所以重启前的旧会话也能跳。
+
+#### 页面 presence（v1）
+
+`POST /_task-notify/presence`，页面 → hub：
+
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `clientId` | string（≤64） | 是 | `page-` + UUID，存 `sessionStorage`（刷新不变，新标签页新 id） |
+| `visible` | boolean | 是 | `document.visibilityState === "visible"` |
+| `focused` | boolean | 是 | `document.hasFocus()` |
+| `mountedSessionId` | string \| null | 是（键必须在） | 该页当前挂的会话；没挂会话传 `null`，**不是省略** |
+| `reportedAt` | ISO string | 否 | 页面自己的时间；hub 只记录，判定一律用 `receivedAt` |
+
+频率：变化即时 + 15 秒周期。hub 侧 60 秒没收到当拍就标 `stale:true`（仍留在 `clients` 里，不删，方便排障），10 分钟没上报才清掉，最多留 32 页。
+
+`visible` 和 `focused` 是两件事，投递需要区分：一个窗口可以可见但没焦点（旁边开着别的窗口），也可以有焦点但被遮住（少见）。**投递优先 visible**（用户看得见才谈得上「跳过去」），visible 里再挑 focused。
+
 
 `stats` 的计数口径（别混用；2026-11-15 因为「心跳在涨」被误读成「桥在正常送」，所以拆开了）：
 
