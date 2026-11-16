@@ -30,15 +30,27 @@ const HISTORY_SID = "session-history-only";
 const BROKEN_SID = "session-store-throws";
 
 const received = [];
+/** 47821 的 /jump 回什么，由用例切换：真实浮岛 0.2 回 {ok,found,scrolled,reason,row,ms}。 */
+let islandJumpReply = { status: 404, body: { ok: false, reason: "Only POST is accepted here." } };
+const islandJumps = [];
 const island = http.createServer((req, res) => {
   const chunks = [];
   req.on("data", (chunk) => chunks.push(chunk));
   req.on("end", () => {
+    const raw = Buffer.concat(chunks).toString("utf8");
+    let parsed = null;
     try {
-      received.push(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+      parsed = raw === "" ? null : JSON.parse(raw);
     } catch {
       /* 坏包忽略 */
     }
+    if (req.url === "/jump") {
+      islandJumps.push(parsed);
+      res.writeHead(islandJumpReply.status, { "content-type": "application/json" });
+      res.end(JSON.stringify(islandJumpReply.body));
+      return;
+    }
+    if (parsed !== null) received.push(parsed);
     res.writeHead(204);
     res.end();
   });
@@ -341,4 +353,80 @@ test("指定一个从没上报过的 targetClientId → no-such-client", async (
   const forced = await jump({ sid: "session-1", targetClientId: "page-ghost" });
   assert.equal(forced.body.ok, false);
   assert.equal(forced.body.error, "no-such-client");
+});
+
+/** 等 hub 把 47821 的回包写进 /status.jump.island（转发是异步的，不能立刻断言）。 */
+async function waitIsland(predicate, timeoutMs = 3000) {
+  const deadline = Date.now() + timeoutMs;
+  let last = null;
+  while (Date.now() < deadline) {
+    const status = await readJson("GET", "/status");
+    last = status.body.jump.island;
+    if (last !== null && predicate(last)) return last;
+    await sleep(40);
+  }
+  return last;
+}
+
+test("转发 47821：真浮岛回 ok → /status.jump.island 记 found/scrolled/row/ms", async () => {
+  islandJumpReply = {
+    status: 200,
+    body: { ok: true, found: true, ms: 15, reason: "ok", row: "dsh:session-1", scrolled: true },
+  };
+  islandJumps.length = 0;
+  // 前面用例留下过 page-b；这里先把它压成不可见，否则它会被挑走、就不是 already-mounted 了。
+  await presence({ clientId: "page-b", visible: false, focused: false, mountedSessionId: "session-other" });
+  await presence({ clientId: "page-a", visible: true, focused: true, mountedSessionId: "session-1" });
+  const delivered = await jump({ sid: "session-1" });
+  assert.equal(delivered.body.reason, "already-mounted");
+  const islandView = await waitIsland((one) => one !== null && one.sid === "session-1");
+  assert.equal(islandView.ok, true, JSON.stringify(islandView));
+  assert.equal(islandView.found, true);
+  assert.equal(islandView.scrolled, true);
+  assert.equal(islandView.reason, "ok");
+  assert.equal(islandView.row, "dsh:session-1");
+  assert.equal(islandView.ms, 15);
+  assert.equal(islandView.source, "already-mounted");
+  assert.deepEqual(islandJumps.at(-1), { sid: "session-1" }, "转发的 body 只能是 {sid}，别塞别的字段");
+});
+
+test("转发 47821：浮岛回 found:false（not-listed）→ 投递仍成功，found 照实记", async () => {
+  islandJumpReply = {
+    status: 200,
+    body: { ok: true, found: false, ms: 940, reason: "not-listed", row: null, scrolled: false },
+  };
+  // 前面用例留下过 page-b；这里先把它压成不可见，否则它会被挑走、就不是 already-mounted 了。
+  await presence({ clientId: "page-b", visible: false, focused: false, mountedSessionId: "session-other" });
+  const delivered = await jump({ sid: "session-1" });
+  assert.equal(delivered.body.ok, true);
+  assert.equal(delivered.body.deliveredTo, "page-a");
+  const islandView = await waitIsland((one) => one !== null && one.reason === "not-listed");
+  assert.equal(islandView.ok, true, "浮岛自己回了 ok:true，就不算失败");
+  assert.equal(islandView.found, false);
+  assert.equal(islandView.scrolled, false);
+  assert.equal(islandView.row, null);
+});
+
+test("转发 47821：浮岛回 500 → 投递仍成功，island.ok=false + reason", async () => {
+  islandJumpReply = { status: 500, body: { ok: false, reason: "boom" } };
+  // 前面用例留下过 page-b；这里先把它压成不可见，否则它会被挑走、就不是 already-mounted 了。
+  await presence({ clientId: "page-b", visible: false, focused: false, mountedSessionId: "session-other" });
+  const delivered = await jump({ sid: "session-1" });
+  assert.equal(delivered.body.ok, true, "岛上加分项失败，不许把投递判失败");
+  assert.equal(delivered.body.deliveredTo, "page-a");
+  const islandView = await waitIsland((one) => one !== null && one.ok === false);
+  assert.equal(islandView.ok, false);
+  assert.equal(islandView.reason, "boom");
+});
+
+test("转发 47821：浮岛不可达 → 投递仍成功，island.ok=false reason=unreachable", async () => {
+  // 前面用例留下过 page-b；这里先把它压成不可见，否则它会被挑走、就不是 already-mounted 了。
+  await presence({ clientId: "page-b", visible: false, focused: false, mountedSessionId: "session-other" });
+  await new Promise((resolve) => island.close(resolve));
+  const delivered = await jump({ sid: "session-1" });
+  assert.equal(delivered.body.ok, true, "浮岛没开是常态，不能连带投递失败");
+  const islandView = await waitIsland((one) => one !== null && one.ok === false && one.reason === "unreachable");
+  assert.equal(islandView.ok, false);
+  assert.equal(islandView.reason, "unreachable");
+  assert.equal(islandView.found, null);
 });

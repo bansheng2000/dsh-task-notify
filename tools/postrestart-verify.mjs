@@ -146,6 +146,35 @@ function established(port) {
   }
 }
 
+/**
+ * 现场重读 47821 的监听者（pid + 镜像）。浮岛已改成 explorer.exe 拉起常驻，
+ * pid 每次运行都可能不同，所以 [4]/[7] 不许沿用 [0] 抓到的那份就不管了：
+ * 每次用之前重读，跟 [0] 不一致就单独告警并记未测，不许当「同一实例」。
+ */
+function readListenerNow() {
+  const lines = listening(47821);
+  if (!lines.length) return { pid: null, image: null, text: "(无人在听)" };
+  const first = lines[0].trim().split(/\s+/);
+  const pid = Number(first[4]);
+  return { pid: Number.isFinite(pid) && pid > 0 ? pid : null, image: imageNameOf(pid), text: lines[0] };
+}
+
+/** [4]/[7] 共用的口径行：现场读、和 [0] 比，不一致就告警+记未测。 */
+function reportListener(tag, refPid = null) {
+  const now = readListenerNow();
+  if (now.pid === null) {
+    console.log(`${tag} 47821 listener：现场读不到（浮岛接收端没起）`);
+    return now;
+  }
+  console.log(`${tag} 47821 listener pid = ${now.pid}，镜像 = ${now.image ?? "(读不到)"}（现场重读，不沿用 [0] 的值）`);
+  const refNum = refPid === null ? null : Number(refPid);
+  if (refNum !== null && Number.isFinite(refNum) && Number(now.pid) !== refNum) {
+    console.log(`⚠ ${tag} 监听者变了：[0] 时是 pid=${refPid}，现在是 pid=${now.pid}——同一次验收里换了实例，结论不能混用`);
+    note("监听者在运行中变了", `${tag} 开始时 47821 listener pid=${refPid}，到这里是 pid=${now.pid}`);
+  }
+  return now;
+}
+
 /** 47821 上的 TIME_WAIT 条数：短连接发完事件就会留下一条，是「事件在动」的可靠痕迹。 */
 function timeWaitCount(port) {
   try {
@@ -251,7 +280,7 @@ async function main() {
   if (evOwners.length && st.pid && !evOwners.includes(String(st.pid))) {
     console.log(`⚠ /status.pid=${st.pid} 不在 47821 的已连接 pid 里——事件可能不是你正在看的这个宿主发的`);
   }
-  if (evPid && st.pid && evPid === String(st.pid)) {
+  if (evPid !== null && st.pid && Number(evPid) === Number(st.pid)) {
     console.log(`⚠ 47821 的 listener 就是宿主自己（pid=${st.pid}），不是浮岛接收端`);
   }
 
@@ -300,6 +329,7 @@ async function main() {
 
   // [4] presence 真样本
   hr("[4] presence 真样本（/mounted）");
+  reportListener("[4]", evPid);
   let mounted = await getJson(`${BASE}/_task-notify/mounted`);
   console.log(`/_task-notify/mounted → http=${mounted.status} ${mounted.text.slice(0, 1500)}`);
   if (!mounted.json) {
@@ -358,7 +388,11 @@ async function main() {
           if (applied > before) break;
         }
         if (applied > before) {
+          if (jump && jump.reason === "already-mounted") {
+          console.log(`目标会话已经在该页前台：reason=already-mounted，hub 直接计 jumpsApplied ${before} → ${applied}（这一档不需要页面回执）`);
+        } else {
           console.log(`页面已 ack：jumpsApplied ${before} → ${applied}（真页面切了会话）`);
+        }
         } else {
           note("/jump 回执", `deliveredTo=${r.json.deliveredTo} 但 8 秒内 jumpsApplied 没涨（页面没轮询到 / openSession 失败）`);
         }
@@ -420,6 +454,7 @@ async function main() {
 
   // [7] 挂载会话
   hr("[7] 挂载会话（/mounted 里 mountedSessionId 非 null）");
+  reportListener("[7]", evPid);
   await refreshMounted();
   pages = Array.isArray(mounted.json?.clients) ? mounted.json.clients : [];
   withMountedSession = pages.find((p) => p.mountedSessionId) ?? null;
