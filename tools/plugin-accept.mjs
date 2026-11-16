@@ -1,28 +1,38 @@
 #!/usr/bin/env node
 /**
- * 重启宿主后的一键验收：一次输出全要，不用拼命令。
+ * 新代码加载验收（原名 postrestart-accept.mjs）：一次输出全要，不用拼命令。
  *
- *   node tools/postrestart-accept.mjs
- *   node tools/postrestart-accept.mjs --expect-running <sid>
- *   node tools/postrestart-accept.mjs --status-url http://127.0.0.1:47822/status --log <path>
+ * 什么时候跑：**任何**想让新代码生效之后 —— 重启宿主，或者 `plugin_manager set_plugin`
+ * 关再开。它证明的是「这个进程里跑的桥是新代码」，不限于「重启后」。
+ *
+ *   node tools/plugin-accept.mjs
+ *   node tools/plugin-accept.mjs --expect-running <sid>
+ *   node tools/plugin-accept.mjs --status-url http://127.0.0.1:47822/status --log <path>
  *
  * 五项，逐项给结论：
- *   1) version  —— /status 有没有 `degraded` / `logFile`（没有 = 进程里还是旧代码）
+ *   1) version  —— /status 有没有 `degraded` / `logFile`（没有 = 这个进程里跑的还是旧代码）
  *   2) clients  —— clients 实际数 + clientList 全量（id/since/ws/probe/probeError）+ 按 ws / probe 分组
- *   3) running  —— 必须非空，sid 全文打印
+ *   3) running  —— 必须非空（**但刚 attach 的 30 秒内不算错**，见 PRECHECK_GRACE_MS）
  *   4) degraded —— 必须 null
  *   5) log      —— floatisle.log 存在，且**今天**有 `client attached` 行（原文）
  *
  * 退出码：0 通过 / 2 端口不通 / 5 running 空 / 6 degraded 非空或 clients=0 / 7 日志缺失或今天没有 attach 行
  *
- * ⚠️ 别拿心跳「送达」当验收条件：浮岛的 47821 接收端还没做，所以
- *    heartbeatsSent 一定是 0、eventsFailed 会一直涨。验收只看「尝试在跑、计数在动」
- *    （eventsAttempted / heartbeats 递增），以及下面五项。
+ * ⚠️ 两个别误判的地方：
+ *   1. 别拿心跳「送达」当验收条件。47821 没接收端时 `heartbeatsSent` 是 0；
+ *      本地有假浮岛在听时它可能是少量成功（实测跑过 4 次的场次）。**判据只看「在尝试」**
+ *      （`eventsAttempted` / `heartbeats` 递增），不看 `heartbeatsSent` 的大或小。
+ *   2. 刚加载完 `running` 会是空的：`running` 靠 `turn/start` 填，而下一次 turn 还没开始。
+ *      所以这里给 PRECHECK_GRACE_MS 宽限：最早那份 client 的 `since` 距今不到 30 秒时，
+ *      running 空只提示、不算失败。
  */
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import http from "node:http";
+
+/** attach 之后 30 秒内 running 空是正常的（要等下一次 turn/start）。 */
+const PRECHECK_GRACE_MS = 30_000;
 
 const argv = process.argv.slice(2);
 function arg(name, fallback) {
@@ -116,20 +126,37 @@ if (clients.length === 0) {
   console.log(`  按 ws 分组: ${byWs.map(([ws, n]) => `${ws} × ${n}`).join(" | ")}`);
   const byProbe = groupBy(clients, (one) => JSON.stringify(one.probe ?? null));
   console.log(`  按 probe 分组: ${byProbe.map(([probe, n]) => `${probe} × ${n}`).join(" | ")}`);
+  if (clientCount > 1) {
+    console.log(`  注：clients=${clientCount}。实测（2026-11-16）每次 plugin_manager set_plugin 关再开都会 +1，`);
+    console.log("      因为宿主 disable 时没调插件的 dispose（日志里没有 `client disposed`）。功能上事件已去重、");
+    console.log("      审批共享同一张票，所以不致命；但这是泄漏，重启可回到 1。");
+  }
 }
 if (clientCount === 0) failures.push("clients：clients=0，这个进程里没有任何插件实例挂在这套桥上");
 
 // ── 3. running ────────────────────────────────────────────────────────────────
 console.log("[3/5] running");
+const oldestSince = clients.reduce((min, one) => {
+  const at = Date.parse(one.since ?? "");
+  return Number.isNaN(at) ? min : min === null ? at : Math.min(min, at);
+}, null);
+const attachedMs = oldestSince === null ? null : Date.now() - oldestSince;
+const fresh = attachedMs !== null && attachedMs < PRECHECK_GRACE_MS;
 if (running.length === 0) {
   console.log("  running: （空）");
-  failures.push("running：空 —— 会话正在跑的话这里必须有 sid");
+  if (fresh) {
+    console.log(`  注：最早那份 client 是 ${(attachedMs / 1000).toFixed(0)} 秒前 attach 的（< ${PRECHECK_GRACE_MS / 1000}s），`);
+    console.log("      刚加载完还没有 turn/start，running 空是正常的，不算失败。等下一次回合再看。");
+  } else {
+    failures.push("running：空 —— 会话正在跑的话这里必须有 sid");
+  }
 } else {
   console.log(`  running(${running.length}):`);
   for (const sid of running) console.log(`    ${sid}`);
 }
 if (EXPECT_RUNNING !== null && !running.includes(EXPECT_RUNNING)) {
-  failures.push(`running：--expect-running ${EXPECT_RUNNING} 不在 running 里`);
+  if (fresh) console.log(`  注：--expect-running ${EXPECT_RUNNING} 还没出现在 running 里（刚 attach，宽限期内）`);
+  else failures.push(`running：--expect-running ${EXPECT_RUNNING} 不在 running 里`);
 }
 
 // ── 4. degraded ───────────────────────────────────────────────────────────────
@@ -163,12 +190,22 @@ if (!fs.existsSync(logPath)) {
   });
   console.log(`  size=${stat.size}B mtime=${stat.mtime.toISOString()}`);
   console.log(`  client attached 行: 全部 ${lines.length} 条，今天 ${todayLines.length} 条（今天=${today}）`);
+  // 优先贴「本进程 pid」那一行：同一个日志文件里可能还有别的进程（测试实例）留下的行。
+  const ownPid = Number(status.pid);
+  const mineToday = Number.isFinite(ownPid)
+    ? todayLines.filter((line) => line.includes(` pid=${ownPid}`) || line.includes(`pid=${ownPid} `))
+    : [];
   if (todayLines.length === 0) {
     console.log("  FAIL 今天没有 client attached（宿主可能没重启，或 attach 没走到那一步）");
     failures.push("log：今天没有 client attached 行");
   } else {
     logOk = true;
-    console.log(`  原文: ${todayLines[todayLines.length - 1].trim()}`);
+    if (mineToday.length > 0) {
+      console.log(`  原文（本进程 ${ownPid}）: ${mineToday[mineToday.length - 1].trim()}`);
+    } else {
+      console.log(`  原文（注意：没有 pid=${status.pid} 的行，下面是日志里最后一条，可能来自别的进程）:`);
+      console.log(`    ${todayLines[todayLines.length - 1].trim()}`);
+    }
   }
 }
 
@@ -183,7 +220,8 @@ console.log(`  lastEventError=${JSON.stringify(stats.lastEventError ?? null)}`);
 if (typeof stats.eventsAttempted === "number" && (stats.eventsSent ?? 0) + (stats.eventsFailed ?? 0) !== stats.eventsAttempted) {
   failures.push("stats：eventsSent + eventsFailed ≠ eventsAttempted（账对不上）");
 }
-console.log("  注：浮岛 47821 接收端未就绪，heartbeatsSent=0 / eventsFailed 上涨是预期的，不算失败。");
+console.log("  注：heartbeatsSent 可能是 0，也可能是少量成功（本地有假浮岛在听时实测会收到），");
+console.log("      不要把 heartbeatsSent 当判据；只看 eventsAttempted / heartbeats 在不在涨。");
 
 // ── 结论 ──────────────────────────────────────────────────────────────────────
 console.log("");

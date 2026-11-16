@@ -511,14 +511,15 @@ config:
 4 份 attach、真 socket 打 47821、10.5 秒收到 **2 条**心跳（首次 + 一个周期 = 每 10 秒 1 条），
 旧版会是 8 条。
 
-### 重启后一键验收：`tools/postrestart-accept.mjs`（2026-11-16）
+### 新代码加载验收：`tools/plugin-accept.mjs`（2026-11-16，原名 `postrestart-accept`）
 
-改完插件必须重启宿主；`plugin_manager` 回 `applied` 不代表新代码在跑（实测 `set_plugin` 两次
-`applied`、`/status` 一个字段都没变）。重启后跑：
+先给结论（2026-11-16 00:00 实测更正，见下方「改完代码怎么生效」）：**关再开只在 hub 已死时能让新代码接管**，
+hub 健康时它只会多挂一个 client。所以正确的生效方式是重启宿主；重启**不是**唯一触发点，
+`set_plugin` 关再开也能（但只在孤儿 hub 场景）。两种情形都用这一条命令验收：
 
 ```bash
-node tools/postrestart-accept.mjs            # 五项一次出：version / clients(+分组) / running / degraded / 日志
-node tools/postrestart-accept.mjs --expect-running <sid>
+node tools/plugin-accept.mjs            # 五项一次出：version / clients(+分组) / running / degraded / 日志
+node tools/plugin-accept.mjs --expect-running <sid>
 ```
 
 它会打 `degraded`/`logFile` 在不在（判新代码）、`clientList` 全量（`id/since/ws/probe/probeError`
@@ -526,8 +527,14 @@ node tools/postrestart-accept.mjs --expect-running <sid>
 以及 `floatisle.log` 今天有没有 `client attached` 行（打印原文）。退出码：`0` 通过 / `2` 端口不通 /
 `5` running 空 / `6` clients=0 或 degraded 非空 / `7` 日志缺失或今天没有 attach 行。
 
-**别拿心跳「送达」当验收条件**：浮岛 47821 接收端还没做，`heartbeatsSent` 一定是 0、`eventsFailed`
-会一直涨。验收只看「在尝试、计数在动」（`eventsAttempted`/`heartbeats` 递增），不看 `sent > 0`。
+两个别误判的地方：
+
+- **别拿心跳「送达」当验收条件。** `heartbeatsSent` 可能是 `0`（47821 无人听），也可能是少量成功
+  （本地有假浮岛在听时实测会收到）。验收只看「在尝试、计数在动」（`eventsAttempted`/`heartbeats` 递增），
+  不看 `heartbeatsSent` 的大或小。
+- **刚加载完 `running` 会是空的。** `running` 靠 `turn/start` 填，下一次 turn 还没开始时它必然空。
+  脚本给 30 秒宽限：最早那份 client 的 `since` 距今不到 30 秒时，空 `running` 只打注、不算失败
+  （`--expect-running` 同样宽限）。
 
 
 `/jump` 仍然只登记不聚焦
@@ -615,14 +622,24 @@ INFO client attached 46720-1 ws="unknown" probe=null
 ### 已知限制
 
 - **岛先答会让已经弹出来的浏览器审批卡变成哑点击**（那张卡还在，再点也不生效）。这是「先答先赢」+「并存」的必然结果，定版时明确不做拦截：先不做，等真用出痛点再加机制。
-- 插件只在**见过 `turn/start` 之后**才知道一个会话在跑；插件热重载/宿主重启时已经在跑的那一轮，要等下一次 `turn/start` 才进 `running`（没有历史扫描）。
+- 插件只在**见过 `turn/start` 之后**才知道一个会话在跑；插件重新加载或宿主重启时已经在跑的那一轮，要等下一次 `turn/start` 才进 `running`（没有历史扫描）。所以刚加载完 `running` 空是正常的，`tools/plugin-accept.mjs` 给 30 秒宽限。
 - 没有 `turn/end` 也没有任何事件的 sid 会在 `running` 里留到 2 小时（`RUNNING_MAX_AGE_MS`），防的是宿主异常退出留下的僵尸行。
 - `/jump` 的延迟上限是 3 秒（客户端轮询间隔）；页面没开着时跳不过去，返回 `ok:false`，浮岛那边请按失败给可见反馈。
 - **端口被占**：47822 绑不上时（例如上一个宿主的进程还没退）事件照样推得出去，但决定收不到——此时每条审批都会在送达后立刻按 `unavailable` 收摊，`GET /status` 的 `listenError` 会写明原因，日志里也有 `cannot listen on 127.0.0.1:47822`。
-- **改完插件要重启宿主才生效**：插件模块不支持热重载。实测（2026-11-15）`plugin_manager set_plugin false → true` 两次都回 `applied`、`changed:true`，`touch` 部署文件也不触发 HMR，`/status` 的 `stats` 计数器一路单调不归零（1973 → 1996 心跳），说明跑的还是内存里那份旧代码。判活别看「已 applied」，看 `/status` 有没有 `recent` 字段（旧版没有），`node tools/postrestart-check.mjs` 一条命令给结论。
+- **改完代码怎么生效：`set_plugin` 关再开只在 hub 已死时有用，正常情况要重启宿主**（2026-11-16 00:00 实测更正）。
+  之前写的「关再开就能热重载」只对了一半，实测过程：在部署文件里给 `/status` 响应加一个 `__marker:"MARKER-Z9"`（只改磁盘，
+  不动内存里的 hub）→ `set_plugin false` 回 `applied` → `true` 回 `applied` → 3 秒后 `/status` 里 **`marker=(无)`**，
+  而 `clients` 从 1 涨到 2 又到 3、`epoch` 不变，日志是 `attach start pid=19680 owner=false` → `client attached 19680-3 … clients=3`，
+  **没有 `client disposed` / `hub shut down`**；只 `set_plugin=false` 后等 4 秒，`47822/status` 仍然 `200`。
+  机制：hub 挂在 `globalThis`，宿主 disable 时没调插件的 `dispose`，新模块 import 后只以 client 身份挂到**旧 hub** 上，
+  `/status` 与事件行为还是旧代码，每关再开一次多泄漏一个 client（1→2→3→4）。
+  那为什么 07:57 那次看起来生效了？因为当时 hub 是 **孤儿**（failed attach 留下的 `clients=0`），新 attach 走自愈分支
+  `orphan hub found` → shutdown → 建新 hub（新代码的 47822），字段才换成新的。**只在 hub 已死时成立。**
+  判活方法：看 `/status` 有没有 `degraded`/`logFile` 这些新字段，并看 `clientList` 是**稳定**还是**每次 +1**——
+  稳定且新字段在 = 新代码接管；每次 +1 = 还是旧 hub。一条命令给结论：`node tools/plugin-accept.mjs`。
 - **同一个进程里插件可能被挂多份，原因未定论**（2026-11-15 实测，桌面宿主 PID 39604）：一个 10 秒周期内 47821 收到 4 条心跳、`netstat` 里 4 条 ESTABLISHED 连接全属 39604，各份 `running` 分别是 `[]` / 2 个 sid / 3 个 sid / `[]`，5 个 sid 分散在不同份里。已经排除两件事：①不是配置重复声明（`profiles/desktop/package.json` 里 `dsh-task-notify` 只出现一次，`cordis.patch.yml` 只有一条 `- id: task-notify`）；②不是 workspace 数量对得上（`storages/workspace.json` 只登记了 2 个 workspace，实例却是 4 份）。4 份的 sid 集合**有重叠**（`session-40979…` 出现在 3 份里），按 workspace 分实例的话本该互斥，但本插件的 `running` 是全局订阅的，所以这条只能算弱证据。**结论：根因未定论**（按 workspace / 按会话·agent / 宿主重复加载，三种都可能），所以走进程级单例兜底，不依赖根因。重启后看 `/status.clientList` 的 `ws`/`probe` 就能定论：4 条的 `ws` 互不相同 = 按 workspace；`ws` 相同 = 重复加载，该往 DSH 侧报。
   未上单例的旧版（部署环境实测）代价很明确：读 `/status` 永远 `running: []`（被恰好没有会话的那份绑走了 47822），`/decision` 打不中真正持有 `pending` 的那份（回 `unknown-sid`）——之前那次「unknown-sid + unavailable」不是协议 bug，是抢端口。
-- **4 倍心跳流量：插件侧已实测压到 1 条流（2026-11-16）**，但生产宿主还没重启，所以不稳定论。实测方式：`node tools/measure-heartbeat.mjs --clients 4` 在**一个真进程**里 attach 四份、真 socket 打 47821，10.5 秒只收到 2 条心跳（首拍 + 一个周期 = 每 10 秒 1 条），旧版同条件会是 8 条；`test/floatisle-fanout.test.mjs` 也钉住「同一 turn/start 只送 1 条、同一审批只建一张票」。生产侧验收：重启后跑 `node tools/postrestart-accept.mjs`（看 `clientList` 与 `eventsDeduped`），再用 `node tools/probe-streams.mjs --seconds 42` 数 `heartbeats`（期望 ≈4）。若重启后仍是 4 条，说明还有别的东西各自建了 hub，回头查宿主侧。
+- **4 倍心跳流量：插件侧已实测压到 1 条流（2026-11-16）**。实测方式：`node tools/measure-heartbeat.mjs --clients 4` 在**一个真进程**里 attach 四份、真 socket 打 47821，10.5 秒只收到 2 条心跳（首拍 + 一个周期 = 每 10 秒 1 条），旧版同条件会是 8 条；`test/floatisle-fanout.test.mjs` 也钉住「同一 turn/start 只送 1 条、同一审批只建一张票」。生产侧现状：本机现役 hub 是 0.12.2（07:57 孤儿自愈时建立），`clients=4` 但 `eventsDeduped` 在涨、心跳只有一条流；验收跑 `node tools/plugin-accept.mjs`（看 `clientList` 与 `eventsDeduped`），再用 `node tools/probe-streams.mjs --seconds 42` 数 `heartbeats`（期望 ≈4）。
 - **多个 DSH 实例同时开着**：先绑上 47822 的那个实例独占决定通道，其它实例的会话会因 `unknown-sid` 答不上（这是实测踩到的坑，会让人误以为 `stale`/`unknown-sid` 判定错了）。要跑两个实例做实验，给其中一个改 `decisionPort`。
 - **审批不设超时**（`approvalHoldMs: 0`）：跟浏览器卡一样，没人答就一直挂着，直到有人答或会话被取消。想给个上限就把它设成毫秒数，到点按 `unavailable` 收摊。
 

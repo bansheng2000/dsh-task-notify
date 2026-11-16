@@ -134,17 +134,48 @@ INFO  listening on http://127.0.0.1:47826
 
 同时插件已做兜底（不依赖根因）：进程级单例（一条心跳流 / 一个 47822 / 一份 running）+ `emit` 内容去重（窗口 1.5 秒，同键只发一条，其余记 `stats.eventsDeduped`）+ 同一审批只建一张票（多份实例共享同一结局，避免后建 entry 覆盖 `hub.pending` 把先建的挂死）。
 
+### 4.3 新发现（2026-11-16 00:00）：宿主 disable 插件时不调 `dispose`，所以「关再开」不能热重载
+
+现场：有人用 `plugin_manager set_plugin(false)` → `set_plugin(true)` 对 `include:task-notify` 做了两次，两次都回
+`application:"applied"`、`changed:true`，3 秒后 `/status` 出现 `degraded`/`logFile`（新代码才有的字段），日志有
+`attach start pid=19680 owner=true`，看起来像「热重载成功」。复测后确认这是**假象**，只在 hub 已死时成立。
+
+复测（同一个 pid 19680）：
+
+1. 只在磁盘上的部署文件里给 `/status` 响应加 `"__marker":"MARKER-Z9"`（语法校验过；磁盘改动不影响内存里的 hub）。
+2. `set_plugin false` → `applied`；`set_plugin true` → `applied`；等 3 秒。
+3. `GET /status`：**`marker` 不存在**（跑的还是内存里的旧实现），`clients` 由 1 → 2 → 3（每关再开一次 **+1**），`epoch` 不变。
+4. `floatisle.log`：`attach start pid=19680 owner=false` → `client attached 19680-3 … clients=3`，
+   **没有 `client disposed`，也没有 `hub shut down`**。
+5. 只做 `set_plugin=false` 后等 4 秒：`47822/status` 仍然 HTTP `200`，端口没关。
+
+机制：hub 挂在 `globalThis` 上，`dispose()` 由插件自己通过 `ctx.on("dispose")` 注册；宿主 disable 时没有走到这条钩子，
+进程里也没有任何模块卸载（新模块只是被重新 import 了一次）。于是新代码的 `attachFloatisle()` 看到的仍是旧 hub，
+只以 client 身份挂上去——`/status`、事件转发、审批仲裁用的全是旧 hub 的实现。
+
+那为什么前面那次「关再开」看起来生效了？因为当时 hub 是 **孤儿**（06:12 那次 failed attach 留下的 `clients=0`）：
+新 attach 命中自愈分支 `orphan hub found …` → 旧 hub `shutdown()` → 新建 hub，47822 换成了新代码的 server，字段才变。
+
+判活与代价：
+- 判据不是「`applied`」，也不是「关再开」，而是 `/status` 有没有新字段 **且** `clientList` 长度是否稳定。
+  每次关再开都 +1 就是没接管（泄漏一个 client；功能上事件已去重、审批共享同一张票，所以不致命，重启回 1）。
+- 想让新代码真正接管：重启宿主；或等 hub 变成孤儿（现在 attach 会自愈）。
+
+这条要作为第 4 个问题提交给 DSH 侧：`plugin_manager set_plugin(false)` 是否会卸载插件、是否会调用插件的
+`dispose`？如果不卸载，官方的「改完代码怎么生效」是什么（是否需要显式 unload API）？
+
 ## 5. 要 DSH 侧回答的问题（报障模板）
 
 1. `dsh-task-notify` 这样的 profile 插件，在一个宿主进程里是否会被**按 workspace / 按会话 / 按 agent** 多次 `apply()`？
 2. 若确实多次 apply，官方推荐的做法是什么（是否应改为「按进程注册一次、内部按会话路由」）？有没有官方的单例/共享资源机制（等价于我用的 `globalThis` hub）？
 3. 多次 apply 时端口 `listen` 冲突（47822 被先挂的一份绑走）是否属于预期？插件侧如何知道自己是第几份？
+4. `plugin_manager set_plugin(false)` 会不会卸载插件 / 调插件 `dispose`？实测（§4.3）没有：端口不关、没有 `client disposed`、每关再开多一个 client。改完代码的官方生效方式是什么？
 
 ## 6. 复现/复核命令
 
 ```bash
-# 重启后一键验收（version / clients+分组 / running / degraded / 日志，五项一次出）
-node tools/postrestart-accept.mjs
+# 新代码加载验收（version / clients+分组 / running / degraded / 日志，五项一次出；重启或关再开后都跑它）
+node tools/plugin-accept.mjs
 # 只看硬结论：clients≥1 且 running 非空
 node tools/postrestart-check.mjs --require-active
 

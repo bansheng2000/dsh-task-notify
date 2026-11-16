@@ -6,6 +6,9 @@
  * 用法：
  *   ELECTRON_RUN_AS_NODE=1 "E:/Programs/DeepSeek Harness/DeepSeek Harness.exe" \
  *     work/e2e/probe-streams.mjs --seconds 40 --log work/e2e/streams.jsonl
+ *
+ * 落盘：不给 --log 时默认按时间戳取名（work/e2e/streams-<YYYYMMDD-HHMMSS>.jsonl），
+ * 每次一条证据，不会被下一次覆盖；显式给 --log 就按给的名字写（同名会覆盖，要留证据请自己带时间戳）。
  */
 import http from "node:http";
 import fs from "node:fs";
@@ -16,7 +19,8 @@ const arg = (name, dflt) => {
   return i > 0 ? process.argv[i + 1] : dflt;
 };
 const seconds = Number(arg("seconds", 40));
-const logPath = arg("log", "work/e2e/streams.jsonl");
+const stamp = new Date().toISOString().replace(/[-:]/g, "").replace(/\..*$/, "").replace("T", "-");
+const logPath = arg("log", `work/e2e/streams-${stamp}.jsonl`);
 
 const lines = [];
 const server = http.createServer((req, res) => {
