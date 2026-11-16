@@ -529,7 +529,7 @@ hub 健康时它只会多挂一个 client。所以正确的生效方式是重启
 `set_plugin` 关再开也能（但只在孤儿 hub 场景）。两种情形都用这一条命令验收：
 
 ```bash
-node tools/plugin-accept.mjs            # 五项一次出：version / clients(+分组) / running / degraded / 日志
+node tools/plugin-accept.mjs            # 六项一次出：version / clients(+分组+clientsLive 差) / running / degraded / 日志 / pending
 node tools/plugin-accept.mjs --expect-running <sid>
 ```
 
@@ -537,7 +537,15 @@ node tools/plugin-accept.mjs --expect-running <sid>
 （`id/since/ws/probe/probeError/lastActivityAt/stale/events/runningSids` 一个不省）+ 按 `ws`/`probe` 分组
 （用来给「4 份 apply」定案）、`running` 全文、`degraded` 必须 `null`、
 以及 `floatisle.log` 今天有没有 `client attached` 行（打印原文，优先贴本进程 pid 那一行）。退出码：`0` 通过 / `2` 端口不通 /
-`5` running 空 / `6` clients=0（或 `clientsLive=0` 但 `running` 非空）或 degraded 非空 / `7` 日志缺失或今天没有 attach 行。
+`5` running 空 / `6` 新代码没上（无 `degraded`/`logFile`）、degraded 非空、clients=0、`clientsLive` 少于 `clients`（有会话在跑时）
+或票上的 `clientId` 对不上 / `7` 日志缺失或今天没有 attach 行。
+
+两处口径（2026-11-16 按 Chief 要求加）：
+
+- **`clients === clientsLive` 才算干净。** 不等时脚本把差值（几条 stale）和那几条的 `lastActivityAt` 打出来；
+  有会话在跑时判失败（活动期不该有死订阅），纯空闲时只提示不算失败。
+- **`pending[].clientId` 必须能在 `clientList` 里找到同 id 那条**（票要能定位到提出它的那份实例，否则 `/decision` 打空时无从查起）。
+  找不到直接判失败，不接受「旧字段名/格式不同」这类解释；`pending` 为空时跳过这项。
 
 两个别误判的地方：
 

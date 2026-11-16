@@ -177,6 +177,13 @@ INFO  listening on http://127.0.0.1:47826
 
 **仍未测**（写清楚，不推断）：在真宿主 4 份 client 都在的情况下，来一个真审批、看 `pending` 是否非空、`/decision` 是否命中——需要桌面上出现一次真实审批（当前会话预设是 `danger-full-access`，审批根本不进 waterfall）。已有的是：①真 DSH 单实例里 approval → `pending` 非空 → `/decision` 命中（`work/e2e/hub1.jsonl`）；②同进程 4 份 fake-ctx 实例共享 hub 时，B 份提的审批被唯一端口的 `/decision` 答成 `allowed-once`（`test/floatisle-singleton.test.mjs`）。等真审批出现时，用 `curl 127.0.0.1:47822/status` 看 `pending[0].clientId` 与该条 `clientList[].stale`，即可给这条定案。
 
+重启后那次验收已把这两条做成脚本判据（`tools/plugin-accept.mjs` 第 6 项与第 2 项的差值段，2026-11-16 加）：
+
+1. `pending[].clientId` 必须存在，且能在 `clientList` 里找到同 `id` 那条；找不到直接判失败（退出码 6），不接受「旧字段名/格式不同」；
+2. `clients` 与 `clientsLive` 两个数都打，`clients === clientsLive` 才算干净；不等就打差值（几条 stale）与那几条的 `lastActivityAt`，有会话在跑时判失败。
+
+脚本自测：`node work/e2e/accept-check-test.mjs`（7 个形状，含票缺 `clientId`、`clientId` 不在 `clientList`、`clients≠clientsLive` 两种、旧代码兜底文案），7/7 pass。
+
 ## 5. 要 DSH 侧回答的问题（报障模板）
 
 1. `dsh-task-notify` 这样的 profile 插件，在一个宿主进程里是否会被**按 workspace / 按会话 / 按 agent** 多次 `apply()`？

@@ -9,15 +9,19 @@
  *   node tools/plugin-accept.mjs --expect-running <sid>
  *   node tools/plugin-accept.mjs --status-url http://127.0.0.1:47822/status --log <path>
  *
- * 五项，逐项给结论：
+ * 六项，逐项给结论：
  *   1) version  —— /status 有没有 `degraded` / `logFile`（没有 = 这个进程里跑的还是旧代码）
  *   2) clients  —— clients 实际数 + clientsLive（还活着的那几份）+ clientList 全量
  *                  （id/since/ws/probe/probeError/lastActivityAt/stale/events/runningSids）+ 按 ws / probe 分组
+ *                  + clients 与 clientsLive 的差（几条 stale、它们的 lastActivityAt）
  *   3) running  —— 必须非空（**但刚 attach 的 30 秒内不算错**，见 PRECHECK_GRACE_MS）
  *   4) degraded —— 必须 null
  *   5) log      —— floatisle.log 存在，且**今天**有 `client attached` 行（原文）
+ *   6) pending  —— 有待批审批时，`pending[].clientId` 必须存在，且能在 `clientList` 里找到同 id 那条
+ *                  （找不到就是失败，不接受「旧字段名/格式不同」这类解释）；无待批则跳过
  *
- * 退出码：0 通过 / 2 端口不通 / 5 running 空 / 6 degraded 非空或 clients=0 / 7 日志缺失或今天没有 attach 行
+ * 退出码：0 通过 / 2 端口不通 / 5 running 空 / 6 新代码没上（无 degraded/logFile）、degraded 非空、clients=0 或
+ * clientId 对不上 / 7 日志缺失或今天没有 attach 行
  *
  * ⚠️ 两个别误判的地方：
  *   1. 别拿心跳「送达」当验收条件。47821 没接收端时 `heartbeatsSent` 是 0；
@@ -102,7 +106,7 @@ const clientCount = typeof status.clients === "number" ? status.clients : -1;
 const running = Array.isArray(status.running) ? status.running : [];
 
 // ── 1. version ────────────────────────────────────────────────────────────────
-console.log("[1/5] version");
+console.log("[1/6] version");
 const hasDegraded = Object.prototype.hasOwnProperty.call(status, "degraded");
 const hasLogFile = Object.prototype.hasOwnProperty.call(status, "logFile");
 console.log(`  degraded 字段: ${hasDegraded ? "有（新代码）" : "无（旧代码，需重启）"}`);
@@ -111,10 +115,10 @@ console.log(`  pid=${status.pid ?? "?"} epoch=${status.epoch ?? "?"} clients=${c
 if (!hasDegraded || !hasLogFile) failures.push("version：进程里还是旧代码（没有 degraded/logFile 字段）");
 
 // ── 2. clients ────────────────────────────────────────────────────────────────
-console.log("[2/5] clients");
+console.log("[2/6] clients");
 const hasLive = Object.prototype.hasOwnProperty.call(status, "clientsLive");
 const liveCount = hasLive ? Number(status.clientsLive) : clientCount;
-console.log(`  clients: ${clientCount}${hasLive ? `（其中活着 clientsLive=${liveCount}）` : "（旧代码没有 clientsLive，按全部算活）"}`);
+console.log(`  clients: ${clientCount}${hasLive ? `（其中活着 clientsLive=${liveCount}）` : "（旧代码没有 clientsLive：这是兼容兜底，按全部算活，**不代表这些 client 真的都活着**）"}`);
 if (status.clientListOverflow === true) {
   console.log(`  clientListOverflow: true（超过 16 条，只列前 16 条；clients=${clientCount}）`);
 }
@@ -145,6 +149,25 @@ if (clients.length === 0) {
     console.log("      审批共享同一张票，所以不致命；但这是泄漏，重启可回到 1。判定看 clientsLive 而不是 clients。");
   }
 }
+// 两个数必须相等才算干净：差异就是 stale（泄漏出来的死订阅）。
+if (hasLive && clientCount !== liveCount) {
+  const staleOnes = clients.filter((one) => one.stale === true);
+  console.log(`  clients≠clientsLive：差 ${clientCount - liveCount} 条 stale（clients=${clientCount} clientsLive=${liveCount}）`);
+  if (staleOnes.length === 0) {
+    console.log("      注：clientList 里没有 stale=true 的条目（超过 16 条被截断时也可能这样），差值仍以两个数为准。");
+  }
+  for (const one of staleOnes) {
+    console.log(`      stale id=${one.id ?? "?"} since=${one.since ?? "?"} lastActivityAt=${one.lastActivityAt ?? "?"} events=${one.events ?? "?"}`);
+  }
+  if (running.length > 0) {
+    failures.push(`clients：clients=${clientCount} 但 clientsLive=${liveCount}（差 ${clientCount - liveCount} 条 stale），活动期不该有死订阅`);
+  } else {
+    console.log("      注：当前没有会话在跑，空闲超过 clientStaleAfterMs 后 stale 属预期，不算失败。");
+  }
+} else if (hasLive) {
+  console.log(`  clients===clientsLive（${clientCount} 条全部算活）`);
+}
+
 // 判据用 clientsLive：泄漏出来的死订阅会让 clients 一直涨，但它证明不了桥还活着。
 if (hasLive && liveCount === 0) {
   if (running.length > 0) {
@@ -158,7 +181,7 @@ if (hasLive && liveCount === 0) {
 }
 
 // ── 3. running ────────────────────────────────────────────────────────────────
-console.log("[3/5] running");
+console.log("[3/6] running");
 const oldestSince = clients.reduce((min, one) => {
   const at = Date.parse(one.since ?? "");
   return Number.isNaN(at) ? min : min === null ? at : Math.min(min, at);
@@ -183,7 +206,7 @@ if (EXPECT_RUNNING !== null && !running.includes(EXPECT_RUNNING)) {
 }
 
 // ── 4. degraded ───────────────────────────────────────────────────────────────
-console.log("[4/5] degraded");
+console.log("[4/6] degraded");
 if (!hasDegraded) {
   console.log("  degraded: （旧代码没有这个字段）");
 } else if (status.degraded === null) {
@@ -195,7 +218,7 @@ if (!hasDegraded) {
 if (status.listenError) failures.push(`degraded：listenError=${status.listenError}`);
 
 // ── 5. log ────────────────────────────────────────────────────────────────────
-console.log("[5/5] log");
+console.log("[5/6] log");
 const logPath = LOG_PATH ?? (typeof status.logFile === "string" && status.logFile !== "" ? status.logFile : defaultLogPath());
 console.log(`  file: ${logPath}`);
 let logOk = false;
@@ -232,6 +255,31 @@ if (!fs.existsSync(logPath)) {
   }
 }
 
+// ── 6. pending（审批票与提出它的那份 client 的关联）────────────────────────────
+console.log("[6/6] pending");
+const pending = Array.isArray(status.pending) ? status.pending : [];
+const clientIds = new Set(clients.map((one) => one.id));
+if (pending.length === 0) {
+  console.log("  pending: （空）—— 没有待批审批，跳过 clientId 关联校验");
+} else {
+  for (const [index, one] of pending.entries()) {
+    console.log(`  - #${index} sid=${one.sid ?? "?"} token=${one.token ?? "?"} tool=${one.tool ?? "?"} clientId=${JSON.stringify(one.clientId ?? null)}`);
+  }
+  // 每条票都必须记下是哪份 client 提的，且那份 client 得在 clientList 里 —— 否则 /decision 会打空。
+  for (const [index, one] of pending.entries()) {
+    const cid = one.clientId;
+    if (cid === null || cid === undefined || cid === "") {
+      failures.push(`pending：第 ${index} 条没有 clientId（该票没记提出者，/decision 打空时无法定位）`);
+      continue;
+    }
+    if (!clientIds.has(cid)) {
+      failures.push(`pending：第 ${index} 条 clientId=${cid} 在 clientList 里找不到同 id 那条`);
+    }
+  }
+  const allLinked = pending.every((one) => one.clientId && clientIds.has(one.clientId));
+  if (allLinked) console.log(`  ✓ 全部 ${pending.length} 条票的 clientId 都能在 clientList 里对上`);
+}
+
 // ── 计数（只证明「在尝试」，不证明「送到了」）──────────────────────────────────
 console.log("stats");
 console.log(
@@ -262,6 +310,16 @@ if (failures.length === 0) {
   process.exit(0);
 }
 for (const one of failures) console.log(`FAIL ${one}`);
-const code = failures.some((one) => one.startsWith("degraded") || one.startsWith("clients")) ? 6 : logOk ? 5 : 7;
+const code = failures.some(
+  (one) =>
+    one.startsWith("degraded") ||
+    one.startsWith("clients") ||
+    one.startsWith("pending") ||
+    one.startsWith("version"),
+)
+  ? 6
+  : logOk
+    ? 5
+    : 7;
 console.log(`EXIT ${code}`);
 process.exit(code);
