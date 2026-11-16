@@ -704,12 +704,17 @@ INFO client attached 46720-1 ws="unknown" probe=null
   ```bash
   node tools/plugin-accept.mjs                    # 六项 + 能力等级，判「新代码在不在」
   node tools/postrestart-verify.mjs --wait-jump 120 --wait-mounted 90
+  node tools/postrestart-verify.mjs --no-jump     # 逃生开关：不打 /jump，不动界面
   ```
 
-  前一条的退出码见上面那节；`postrestart-verify.mjs` 是重启后**一次跑完整套**：宿主身份、
+  前一条的退出码见上面那节；`postrestart-verify.mjs` 是重启后**一次跑完整套**：宿主身份
+  （含 47821 的 listener pid = 浮岛接收端、47821 上 ESTABLISHED 的 pid 是否就是 `/status.pid`）、
   `plugin-accept` 的 RESULT、五个字段实值、重启后日志、`/mounted` 真 presence、`/jump` 真投递、
   浮岛点击（等 `jump.seq` 涨）、挂载会话。它只读不写，**不会伪造 presence**；哪一项没拿到
-  真样本就写「未测 + 缺什么」并给 `EXIT 3`。
+  真样本就写「未测 + 缺什么」并给 `EXIT 3`。默认**真打** `/jump`（打之前先打印
+  「即将 POST /jump → 会让 GUI 切换会话、浮岛跳行（sid=…）」），不想动界面加 `--no-jump`。
+  两个脚本只 import Node 内置模块（`node:fs/os/path/http/child_process/url`），从
+  `D:/文档/Bot/通知/src/tools/` 直接跑即可，不依赖 profile 的 `node_modules`。
   （`tools/postrestart-check.mjs` 是早期版本，只看 `recent` 字段在不在，已被上面两条取代。）
 
 ### 已知限制

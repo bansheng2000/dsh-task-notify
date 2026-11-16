@@ -4,13 +4,19 @@
  *
  *   node tools/postrestart-verify.mjs
  *   node tools/postrestart-verify.mjs --wait-jump 120 --wait-mounted 90
+ *   node tools/postrestart-verify.mjs --no-jump          # 逃生开关：不打 /jump
  *   node tools/postrestart-verify.mjs --status-url http://127.0.0.1:47822/status --expect-running <sid>
+ *
+ * 默认**真打** `POST /jump`（用户在场时要看界面真跳），打之前会先打印一行
+ * 「即将 POST /jump → 会让 GUI 切换会话、浮岛跳行（sid=…）」。不想动界面加 `--no-jump`。
  *
  * 它只**读**，不伪造：整个过程不会 POST /_task-notify/presence。真 presence 只能由
  * 浏览器里的 client.js 发出来；拿不到就打「未测 + 缺什么」，不用 curl 造一条充数。
  *
  * 七段，逐段给「实测 / 未测」：
- *   [0] 宿主身份   —— netstat 里 47821/47822 的 LISTENING 行 + /status 原文（截断提示）
+ *   [0] 宿主身份   —— netstat 里 47821/47822 的 LISTENING 行（含 47821 的 listener pid = 浮岛接收端）
+ *                    + 47821 的 ESTABLISHED 连接及其 pid（证明事件由 /status.pid 这个进程发出）
+ *                    + /status 原文（截断提示）
  *   [1] 验收脚本   —— 调 tools/plugin-accept.mjs，贴它的 RESULT 原文与退出码
  *   [2] 五个字段   —— degraded / logFile / clientsLive / clientList[].stale / pending[].clientId 的实值
  *   [3] 重启后日志 —— floatisle.log 里 `attach start pid=<宿主 pid>` 的原文行（pid 必须是当前宿主）
@@ -46,6 +52,8 @@ const WAIT_JUMP = Number(arg("wait-jump", "0"));
 const WAIT_MOUNTED = Number(arg("wait-mounted", "0"));
 const EXPECT_RUNNING = arg("expect-running", null);
 const SID_OVERRIDE = arg("sid", null);
+/** 默认真打 /jump（用户在场时要看界面真跳）。--no-jump 是逃生开关，只跳过 [5]，其余照跑。 */
+const DO_JUMP = !argv.includes("--no-jump");
 
 const untested = [];
 function note(name, why) {
@@ -118,6 +126,24 @@ function listening(port) {
   }
 }
 
+function established(port) {
+  try {
+    const out = execFileSync("netstat", ["-ano"], { encoding: "utf8", windowsHide: true });
+    return out
+      .split(/\r?\n/)
+      .filter((l) => l.includes("ESTABLISHED") && new RegExp(`[:.]${port}\\s`).test(l))
+      .map((l) => l.trim().replace(/\s+/g, " "));
+  } catch {
+    return [];
+  }
+}
+
+/** netstat 行的最后一列就是 pid。 */
+function pidOf(line) {
+  const m = line.match(/(\d+)$/);
+  return m ? m[1] : null;
+}
+
 function fieldPresent(list, key) {
   if (!Array.isArray(list) || list.length === 0) return "未知（无条目，无从判断）";
   return list.some((one) => one && Object.prototype.hasOwnProperty.call(one, key)) ? "有" : "无";
@@ -130,7 +156,9 @@ async function main() {
   hr("[0] 宿主身份");
   const evLines = listening(47821);
   const deLines = listening(47822);
+  const evPid = evLines.length ? pidOf(evLines[0]) : null;
   console.log(`47821 LISTENING: ${evLines.length ? evLines.join(" | ") : "（无人在听：浮岛接收端未起，或端口空）"}`);
+  console.log(`47821 listener pid = ${evPid ?? "(无)"}（这一行就是浮岛接收端；下面 [5]/[6] 的事件都发给它）`);
   console.log(`47822 LISTENING: ${deLines.length ? deLines.join(" | ") : "（无人在听）"}`);
 
   const first = await getJson(STATUS_URL);
@@ -154,6 +182,17 @@ async function main() {
   const deOwners = deLines.map((l) => l.split(" ").pop());
   if (deOwners.length && st.pid && !deOwners.includes(String(st.pid))) {
     console.log(`⚠ 47822 的 LISTENING pid=${deOwners.join(",")} 与 /status.pid=${st.pid} 不一致`);
+  }
+  // 「宿主发事件的对端」与「浮岛接收端」是不是同一个：宿主都会向 47821 建 ESTABLISHED 连接，
+  // 这里只证明连接确实由 /status.pid 这个进程发往 47821，且 47821 的 listener 不是它自己。
+  const evConns = established(47821);
+  const evOwners = [...new Set(evConns.map((l) => pidOf(l)).filter(Boolean))];
+  console.log(`47821 ESTABLISHED 连接 ${evConns.length} 条，对端 pid = ${evOwners.length ? evOwners.join(",") : "(无)"}`);
+  if (evOwners.length && st.pid && !evOwners.includes(String(st.pid))) {
+    console.log(`⚠ /status.pid=${st.pid} 不在 47821 的已连接 pid 里——事件可能不是你正在看的这个宿主发的`);
+  }
+  if (evPid && st.pid && evPid === String(st.pid)) {
+    console.log(`⚠ 47821 的 listener 就是宿主自己（pid=${st.pid}），不是浮岛接收端`);
   }
 
   // [1] plugin-accept
@@ -235,9 +274,13 @@ async function main() {
   const running = Array.isArray(st.running) ? st.running : [];
   const sid = SID_OVERRIDE || running[0] || null;
   console.log(`running=${JSON.stringify(running)}${sid ? `  用 sid=${sid}` : ""}`);
-  if (!sid) {
+  if (!DO_JUMP) {
+    console.log("--no-jump：跳过这一步，不打 /jump（其余各段照跑）");
+    note("/jump", "加了 --no-jump，本轮没打（缺：真实投递与页面 ack 的证据）");
+  } else if (!sid) {
     note("/jump", "running 为空，没有真 sid 可打（要么宿主刚启动还没 turn，要么 turn/end 之后没新 turn）");
   } else {
+    console.log(`即将 POST /jump → 会让 GUI 切换会话、浮岛跳行（sid=${sid}）`);
     const r = await postJson(`${BASE}/jump`, { sid });
     console.log(`POST /jump {"sid":"${sid}"} → http=${r.status} ${r.text.slice(0, 600)}`);
     if (!r.json) note("/jump", "没有 JSON 响应");
