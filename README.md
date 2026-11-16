@@ -649,7 +649,15 @@ presence ×2 → /mounted count:2（page-other 在前，按最近上报倒序）
 浮岛收到 → {"type":"presence","clientId":"page-e2e","visible":true,"focused":true,"mountedSessionId":null,"ts":…}
 ```
 
-**未测**：浏览器里的真页面（`lib/client.js` 的 fetch 走真 webServer 路由）、鼠标真点浮岛任务行。上面那个 curl 冒充的是页面这一侧。
+**未测**：浏览器里的真页面（`lib/client.js` 的 fetch 走真 webServer 路由）——上面那个 curl 冒充的就是页面这一侧。
+
+**已验（样本来源要写清，别混）**：
+
+| 事实 | 状态 | 样本来源 |
+|---|---|---|
+| 岛上点任务行 → 我们收到 `POST /jump` 并投递 | ✅ 已验 | **用户真手点**；岛端日志 `agent-jump.log`：`delivered \| POST /jump sid=session-ef0dafbc-… \| status=200 \| {"ok":true,"seq":7,…,"reason":"delivered"} \| delivered in 2 ms`；同一文件还有 `already-open \| status=- \| 1 ms`（点的是已在前台的会话，岛短路没发 HTTP）。这是 **0.13.1 的入站链路**（岛 → `47822` → 投递 → 页面 ack） |
+| 0.13.2 转发拿到真落点（`found=true/scrolled=true/row=dsh:session-…`） | ✅ 已验 | **合成页面 + 真 sid + 真浮岛**：`work/e2e/island-forward-real.mjs`（`clientId:"page-real-row"` 由脚本 POST，sid 由假 ctx 的 sessions store 认，`resolvedVia:"sessions"`）；原始值见 `work/e2e/verify-island-forward/NOTE.md`。**不是真页面样本** |
+| 真页面 + 0.13.2 转发 | ⬜ 未测 | 等宿主内存换成 0.13.2；真页面那一档目前只有 Chief 侧 0.13.1 的 `seq=7 reason=delivered` 样本 |
 
 `{"ok":true}` 的含义是**决定已注入 DSH 并落定**（等瀑布真的把结果返回去了才回），不是「我收到了」。注入失败必须 `ok:false`；浮岛 1 秒超时会显示「超时」，与「被拒(stale)」分开。
 
