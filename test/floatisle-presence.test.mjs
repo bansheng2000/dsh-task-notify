@@ -168,6 +168,10 @@ test("presence 上报：每一页一条，不合并；挂载为 null 也算一�
   assert.equal(byId.get("page-b").mountedSessionId, null);
   assert.equal(byId.get("page-b").visible, false);
   assert.equal(byId.get("page-a").stale, false);
+  // 时间格式必须统一成 ISO：这条报文里 ts/receivedAt 一个 ISO 一个毫秒数会让浮岛只能猜。
+  assert.match(byId.get("page-a").receivedAt, /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
+  assert.equal(typeof byId.get("page-a").ageMs, "number");
+  assert.ok(byId.get("page-a").ageMs >= 0);
 });
 
 test("presence 只接受合法形状：脏 key 一律拒", async () => {

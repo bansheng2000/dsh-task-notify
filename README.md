@@ -467,6 +467,21 @@ curl -s http://127.0.0.1:47822/status | head -c 400
 | `POST /_task-notify/jump-ack`（别名 `/jump-ack`） | `{"clientId","seq","sid"}` | `{"ok":true,"seq","appliedAt","jumpsApplied"}` / `{"ok":false,"error":"stale"\|"not-target"\|"bad-ack"}` |
 | `GET /status` | — | `{running, pending, recent, clients, clientsLive, clientList, clientListOverflow, pid, epoch, degraded, logFile, presence, jump, stats}`，排障用 |
 
+`/_task-notify/mounted`（别名 `/mounted`）的 `clients[]` 字段与类型 —— **时间一律 ISO 字符串**，别猜格式（2026-11-16 这里曾经 `ts` 是 ISO、`receivedAt` 是毫秒数，浮岛要算新鲜度时只能猜）：
+
+| 字段 | 类型 | 说明 |
+| --- | --- | --- |
+| `clientId` | string | 页面自报的 id（`page-`+UUID） |
+| `mountedSessionId` | string \| null | 该页当前挂的会话；没挂是 `null` |
+| `visible` / `focused` | boolean | 页面自报 |
+| `reportedAt` | ISO string \| null | 页面自己给的时间，没给就是 `null` |
+| `receivedAt` | ISO string | hub 收到的时间（**不是毫秒数**） |
+| `ageMs` | number | 距最近一次上报多少毫秒；算新鲜度直接用这个，别自己减两个时间字符串 |
+| `stale` | boolean | `ageMs > 60_000` |
+| `reports` | number | 这个 id 累计上报次数（排障用） |
+
+`POST /_task-notify/presence` 的回包同样是 ISO：`{"ok":true,"clientId","receivedAt":"2026-11-16T07:36:43.978Z"}`。
+
 #### `/jump` 为什么不是「回 ok 就算跳了」
 
 浮岛的 F2 硬要求是「点了没跳」不许再靠 `ok:true` 猜。所以跳转拆成三步，每一步都有可核对的字段：
@@ -600,7 +615,7 @@ clients=0、`clientsLive` 少于 `clients`（有会话在跑时）或票上的 `
   （`--expect-running` 同样宽限）。
 
 
-`/jump` 的三步（挑页 → 目标页轮询 → ack）见上面「反向」那节。补一条实测（2026-11-16，真 DSH `notifytest` 单实例 + 假浮岛收 47821，脚本 `work/e2e/verify-jump.sh`，原始输出 `work/e2e/verify-jump/`）：
+`/jump` 的三步（挑页 → 目标页轮询 → ack）见上面「反向」那节。补一条实测（2026-11-16，真 DSH `notifytest` 单实例；脚本与原始输出都在仓库里：`work/e2e/verify-jump.sh` + `work/e2e/verify-jump/README.md`，同目录有各步的原始 JSON）：
 
 ```
 presence ×2 → /mounted count:2（page-other 在前，按最近上报倒序）

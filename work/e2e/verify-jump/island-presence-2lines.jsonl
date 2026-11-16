@@ -1,0 +1,2 @@
+{"t":"2026-11-16T07:36:43.980Z","kind":"event","method":"POST","path":"/event","body":{"type":"presence","clientId":"page-e2e","visible":true,"focused":true,"mountedSessionId":null,"ts":"2026-11-16T07:36:43.978Z"}}
+{"t":"2026-11-16T07:36:44.013Z","kind":"event","method":"POST","path":"/event","body":{"type":"presence","clientId":"page-other","visible":false,"focused":true,"mountedSessionId":"session-elsewhere","ts":"2026-11-16T07:36:44.012Z"}}
