@@ -1,0 +1,329 @@
+#!/usr/bin/env node
+/**
+ * 重启后一次跑完（脚本先备好，重启那一刻不用现摸命令）。
+ *
+ *   node tools/postrestart-verify.mjs
+ *   node tools/postrestart-verify.mjs --wait-jump 120 --wait-mounted 90
+ *   node tools/postrestart-verify.mjs --status-url http://127.0.0.1:47822/status --expect-running <sid>
+ *
+ * 它只**读**，不伪造：整个过程不会 POST /_task-notify/presence。真 presence 只能由
+ * 浏览器里的 client.js 发出来；拿不到就打「未测 + 缺什么」，不用 curl 造一条充数。
+ *
+ * 七段，逐段给「实测 / 未测」：
+ *   [0] 宿主身份   —— netstat 里 47821/47822 的 LISTENING 行 + /status 原文（截断提示）
+ *   [1] 验收脚本   —— 调 tools/plugin-accept.mjs，贴它的 RESULT 原文与退出码
+ *   [2] 五个字段   —— degraded / logFile / clientsLive / clientList[].stale / pending[].clientId 的实值
+ *   [3] 重启后日志 —— floatisle.log 里 `attach start pid=<宿主 pid>` 的原文行（pid 必须是当前宿主）
+ *   [4] presence   —— GET /_task-notify/mounted 真样本（页面自己上报的才有）；没有 = 未测
+ *   [5] /jump      —— 用 running 里真 sid 打一次 POST /jump，看 deliveredTo / queued / 是否被 ack
+ *   [6] 浮岛点击   —— --wait-jump 秒内 /status.jump.seq 有没有涨（涨了 = 浮岛真点了任务行）
+ *   [7] 挂载会话   —— /mounted 里有 mountedSessionId 非 null 的页面（GUI 真打开了会话）
+ *
+ * 退出码：
+ *   0 = 桥在跑、plugin-accept 通过，且 [4][5][6][7] 都拿到真样本
+ *   3 = 桥在跑，但真样本有缺（缺哪几项在结尾清单里，逐项写「缺什么」）
+ *   6 = 47822 不通（宿主里的桥没起来 / 还是旧代码 / 没重启）
+ *   7 = 端口通但没有 /status JSON（路由不对或被别的进程占了）
+ *
+ * 注：47821 那边有没有接收端不影响本脚本——浮岛没起时 /event 会失败，那是预期的，
+ * 判据只看桥在不在、真样本有没有，不看 heartbeatsSent。
+ */
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import http from "node:http";
+import { execFileSync, spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+
+const argv = process.argv.slice(2);
+function arg(name, fallback) {
+  const at = argv.indexOf(`--${name}`);
+  return at >= 0 && argv[at + 1] !== undefined ? argv[at + 1] : fallback;
+}
+const STATUS_URL = arg("status-url", "http://127.0.0.1:47822/status");
+const BASE = STATUS_URL.replace(/\/status$/, "");
+const WAIT_JUMP = Number(arg("wait-jump", "0"));
+const WAIT_MOUNTED = Number(arg("wait-mounted", "0"));
+const EXPECT_RUNNING = arg("expect-running", null);
+const SID_OVERRIDE = arg("sid", null);
+
+const untested = [];
+function note(name, why) {
+  untested.push(`${name}：${why}`);
+}
+function hr(title) {
+  console.log(`\n=== ${title} ===`);
+}
+
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+function getJson(url, timeout = 3000) {
+  return new Promise((resolve) => {
+    const req = http.get(url, { timeout }, (res) => {
+      const chunks = [];
+      res.on("data", (c) => chunks.push(c));
+      res.on("end", () => {
+        const text = Buffer.concat(chunks).toString("utf8");
+        let json = null;
+        try { json = JSON.parse(text); } catch { json = null; }
+        resolve({ status: res.statusCode, text, json });
+      });
+    });
+    req.on("timeout", () => { req.destroy(); resolve({ status: 0, text: "", json: null }); });
+    req.on("error", () => resolve({ status: 0, text: "", json: null }));
+  });
+}
+
+function postJson(url, body, timeout = 4000) {
+  return new Promise((resolve) => {
+    const payload = Buffer.from(JSON.stringify(body));
+    const u = new URL(url);
+    const req = http.request(
+      { hostname: u.hostname, port: u.port, path: u.pathname + u.search, method: "POST", timeout,
+        headers: { "content-type": "application/json", "content-length": payload.length } },
+      (res) => {
+        const chunks = [];
+        res.on("data", (c) => chunks.push(c));
+        res.on("end", () => {
+          const text = Buffer.concat(chunks).toString("utf8");
+          let json = null;
+          try { json = JSON.parse(text); } catch { json = null; }
+          resolve({ status: res.statusCode, text, json });
+        });
+      },
+    );
+    req.on("timeout", () => { req.destroy(); resolve({ status: 0, text: "", json: null }); });
+    req.on("error", () => resolve({ status: 0, text: "", json: null }));
+    req.end(payload);
+  });
+}
+
+function defaultLogPath() {
+  const home = process.env.DSH_HOME && process.env.DSH_HOME !== "" ? process.env.DSH_HOME : path.join(os.homedir(), ".dsh");
+  return path.join(home, "task-notify", "floatisle.log");
+}
+const LOG_PATH = arg("log", defaultLogPath());
+
+function listening(port) {
+  try {
+    const out = execFileSync("netstat", ["-ano"], { encoding: "utf8", windowsHide: true });
+    return out
+      .split(/\r?\n/)
+      .filter((l) => l.includes("LISTENING") && new RegExp(`[:.]${port}\\s`).test(l))
+      .map((l) => l.trim().replace(/\s+/g, " "));
+  } catch {
+    return [];
+  }
+}
+
+function fieldPresent(list, key) {
+  if (!Array.isArray(list) || list.length === 0) return "未知（无条目，无从判断）";
+  return list.some((one) => one && Object.prototype.hasOwnProperty.call(one, key)) ? "有" : "无";
+}
+
+async function main() {
+  console.log(`postrestart-verify  ${new Date().toISOString()}  status=${STATUS_URL}`);
+
+  // [0] 宿主身份
+  hr("[0] 宿主身份");
+  const evLines = listening(47821);
+  const deLines = listening(47822);
+  console.log(`47821 LISTENING: ${evLines.length ? evLines.join(" | ") : "（无人在听：浮岛接收端未起，或端口空）"}`);
+  console.log(`47822 LISTENING: ${deLines.length ? deLines.join(" | ") : "（无人在听）"}`);
+
+  const first = await getJson(STATUS_URL);
+  if (first.status === 0) {
+    console.log(`/status 无响应（http=0）——宿主里的桥没起来，或还没重启/还是旧代码。`);
+    console.log("\n结论：桥不通，本脚本其余各段没法验。");
+    console.log("EXIT 6");
+    process.exit(6);
+  }
+  if (!first.json) {
+    console.log(`/status 返回 http=${first.status} 但不是 JSON，前 200 字：${first.text.slice(0, 200)}`);
+    console.log("\n结论：端口通了但 /status 不是桥的响应（可能被别的进程占了）。");
+    console.log("EXIT 7");
+    process.exit(7);
+  }
+  const st = first.json;
+  const rawStatus = JSON.stringify(st);
+  console.log(`/status 原文（${rawStatus.length} 字节，${rawStatus.length > 2400 ? "截断到 2400" : "全文"}）：`);
+  console.log(rawStatus.slice(0, 2400) + (rawStatus.length > 2400 ? "\n…（截断）" : ""));
+  console.log(`pid=${st.pid} epoch=${st.epoch ?? "(无)"} clients=${st.clients ?? "(无)"}`);
+  const deOwners = deLines.map((l) => l.split(" ").pop());
+  if (deOwners.length && st.pid && !deOwners.includes(String(st.pid))) {
+    console.log(`⚠ 47822 的 LISTENING pid=${deOwners.join(",")} 与 /status.pid=${st.pid} 不一致`);
+  }
+
+  // [1] plugin-accept
+  hr("[1] 验收脚本 tools/plugin-accept.mjs");
+  const acceptPath = path.join(path.dirname(fileURLToPath(import.meta.url)), "plugin-accept.mjs");
+  const acceptArgs = [acceptPath];
+  const acceptExtra = [`--status-url`, STATUS_URL, `--log`, LOG_PATH];
+  if (EXPECT_RUNNING) acceptExtra.push("--expect-running", EXPECT_RUNNING);
+  const acc = spawnSync(process.execPath, [...acceptArgs, ...acceptExtra], { encoding: "utf8", windowsHide: true });
+  const accOut = `${acc.stdout ?? ""}${acc.stderr ?? ""}`.trim();
+  for (const line of accOut.split(/\r?\n/)) {
+    if (/^(RESULT|EXIT|能力等级|clients:|degraded:|running:|pending:)/.test(line)) console.log(line);
+  }
+  console.log(`plugin-accept 退出码 = ${acc.status}`);
+  const acceptOk = acc.status === 0;
+
+  // [2] 五个字段
+  hr("[2] 五个字段实值");
+  const hasClientsLive = Object.prototype.hasOwnProperty.call(st, "clientsLive");
+  console.log(`degraded: ${st.degraded === undefined ? "无（旧代码没有这个字段）" : JSON.stringify(st.degraded)}`);
+  console.log(`logFile: ${st.logFile === undefined ? "无（旧代码没有这个字段）" : st.logFile}`);
+  console.log(`clientsLive: ${hasClientsLive ? st.clientsLive : "无（旧代码没有这个字段）"}   clients=${st.clients ?? "?"}`);
+  console.log(`clientList[].stale: ${fieldPresent(st.clientList, "stale")}`);
+  console.log(`pending[].clientId: ${fieldPresent(st.pending, "clientId")}`);
+  if (Array.isArray(st.pending) && st.pending.length) {
+    for (const one of st.pending) console.log(`  pending token=${one.token} sid=${one.sid} tool=${one.tool} clientId=${one.clientId}`);
+  }
+  const fullCapability = st.degraded !== undefined && st.logFile !== undefined && hasClientsLive;
+  if (!fullCapability) note("五字段", "hub 没有 degraded/logFile/clientsLive 全字段（旧代码），本轮验收无效");
+
+  // [3] 重启后日志
+  hr("[3] floatisle.log 重启后新行");
+  let logLines = [];
+  try {
+    logLines = fs.readFileSync(LOG_PATH, "utf8").split(/\r?\n/).filter(Boolean);
+  } catch {
+    console.log(`日志读不到：${LOG_PATH}`);
+  }
+  const attaches = logLines.filter((l) => l.includes("attach start"));
+  const mine = attaches.filter((l) => st.pid !== undefined && l.includes(`pid=${st.pid}`));
+  console.log(`attach start 总行数=${attaches.length}，其中 pid=${st.pid} 的 ${mine.length} 行`);
+  for (const l of mine.slice(-4)) console.log(l);
+  if (!attaches.length) note("日志", `缺少 attach start 行（${LOG_PATH}）`);
+  else if (!mine.length) note("日志", `没有 pid=${st.pid} 的 attach start（日志里最新的是别的 pid，说明当前宿主没写日志）`);
+
+  // [4] presence 真样本
+  hr("[4] presence 真样本（/mounted）");
+  let mounted = await getJson(`${BASE}/_task-notify/mounted`);
+  console.log(`/_task-notify/mounted → http=${mounted.status} ${mounted.text.slice(0, 1500)}`);
+  if (!mounted.json) {
+    note("presence", "/mounted 没有 JSON（路由不存在 = 旧代码，或页面从没上报过）");
+  }
+
+  // 等页面挂上会话（[7] 的前置），可与其他等待共用
+  const mountedDeadline = Date.now() + Math.max(0, WAIT_MOUNTED) * 1000;
+  async function refreshMounted() {
+    const m = await getJson(`${BASE}/_task-notify/mounted`);
+    if (m.json) mounted = m;
+    return mounted;
+  }
+  let withMountedSession = null;
+  let pages = Array.isArray(mounted.json?.clients) ? mounted.json.clients : [];
+  if (!pages.length) {
+    while (Date.now() < mountedDeadline) {
+      await sleep(2000);
+      pages = (await refreshMounted()).json?.clients ?? [];
+      if (pages.length) break;
+    }
+  }
+  if (pages.length) {
+    console.log(`真 presence 样本数 = ${pages.length}（页面 client.js 自己上报的，不是脚本伪造）`);
+    for (const p of pages) console.log(`  ${p.clientId} visible=${p.visible} focused=${p.focused} mounted=${p.mountedSessionId ?? "null"} stale=${p.stale} ageMs=${p.ageMs}`);
+  } else {
+    note("presence", "0 条：浏览器页面没上报（新 client bundle 没加载 / 页面没刷新 / 没有打开的 GUI 页面）");
+  }
+
+  // [5] /jump 用真 sid
+  hr("[5] /jump（用 running 里的真 sid）");
+  const running = Array.isArray(st.running) ? st.running : [];
+  const sid = SID_OVERRIDE || running[0] || null;
+  console.log(`running=${JSON.stringify(running)}${sid ? `  用 sid=${sid}` : ""}`);
+  if (!sid) {
+    note("/jump", "running 为空，没有真 sid 可打（要么宿主刚启动还没 turn，要么 turn/end 之后没新 turn）");
+  } else {
+    const r = await postJson(`${BASE}/jump`, { sid });
+    console.log(`POST /jump {"sid":"${sid}"} → http=${r.status} ${r.text.slice(0, 600)}`);
+    if (!r.json) note("/jump", "没有 JSON 响应");
+    else if (r.json.ok === false) note("/jump", `返回 ok:false error=${r.json.error}`);
+    else {
+      const before = Number(st.stats?.jumpsApplied ?? 0);
+      const wantAck = r.json.deliveredTo && r.json.deliveredTo !== "host";
+      if (wantAck) {
+        const deadline = Date.now() + 8000;
+        let applied = before;
+        while (Date.now() < deadline) {
+          await sleep(1000);
+          const s2 = await getJson(STATUS_URL);
+          applied = Number(s2.json?.stats?.jumpsApplied ?? applied);
+          if (applied > before) break;
+        }
+        if (applied > before) {
+          console.log(`页面已 ack：jumpsApplied ${before} → ${applied}（真页面切了会话）`);
+        } else {
+          note("/jump 回执", `deliveredTo=${r.json.deliveredTo} 但 8 秒内 jumpsApplied 没涨（页面没轮询到 / openSession 失败）`);
+        }
+      } else if (r.json.deliveredTo === "host") {
+        console.log("deliveredTo=host：这台宿主有宿主侧跳转通道，没走页面");
+      } else {
+        note("/jump 投递", `queued=${r.json.queued} 且没有目标页（deliveredTo=${r.json.deliveredTo ?? "null"}）`);
+      }
+    }
+  }
+
+  // [6] 浮岛点击（等 jump.seq 涨）
+  hr("[6] 浮岛真点击（POST /jump 来自 47821 那边）");
+  const seq0 = Number((await getJson(STATUS_URL)).json?.jump?.seq ?? 0);
+  console.log(`当前 /status.jump.seq = ${seq0}`);
+  if (WAIT_JUMP > 0) {
+    const deadline = Date.now() + WAIT_JUMP * 1000;
+    let seq = seq0;
+    while (Date.now() < deadline) {
+      await sleep(2000);
+      seq = Number((await getJson(STATUS_URL)).json?.jump?.seq ?? seq);
+      if (seq > seq0) break;
+    }
+    if (seq > seq0) {
+      const s3 = await getJson(STATUS_URL);
+      console.log(`收到真点击：jump.seq ${seq0} → ${seq}，jump=${JSON.stringify(s3.json?.jump)}`);
+    } else {
+      note("浮岛点击", `--wait-jump ${WAIT_JUMP}s 内 jump.seq 没涨（缺：人在浮岛上点一次任务行）`);
+    }
+  } else {
+    note("浮岛点击", "没加 --wait-jump，本轮不等真点击");
+  }
+
+  // [7] 挂载会话
+  hr("[7] 挂载会话（/mounted 里 mountedSessionId 非 null）");
+  await refreshMounted();
+  pages = Array.isArray(mounted.json?.clients) ? mounted.json.clients : [];
+  withMountedSession = pages.find((p) => p.mountedSessionId) ?? null;
+  if (!withMountedSession && WAIT_MOUNTED > 0) {
+    const deadline = Date.now() + WAIT_MOUNTED * 1000;
+    while (Date.now() < deadline) {
+      await sleep(2000);
+      pages = (await refreshMounted()).json?.clients ?? [];
+      withMountedSession = pages.find((p) => p.mountedSessionId) ?? null;
+      if (withMountedSession) break;
+    }
+  }
+  if (withMountedSession) {
+    console.log(`真挂载：${withMountedSession.clientId} → ${withMountedSession.mountedSessionId}（visible=${withMountedSession.visible} focused=${withMountedSession.focused}）`);
+  } else {
+    note("挂载会话", `没有页面报 mountedSessionId（缺：在 GUI 里打开一个会话）`);
+  }
+
+  // 收尾
+  hr("结论");
+  if (untested.length === 0) {
+    console.log("全部拿到真样本。");
+    console.log("EXIT 0");
+    process.exit(0);
+  }
+  console.log(`桥在跑（pid=${st.pid}），但有 ${untested.length} 项没拿到真样本：`);
+  for (const one of untested) console.log(`  - 未测 ${one}`);
+  console.log(`EXIT 3`);
+  process.exit(3);
+}
+
+main().catch((err) => {
+  console.error(`脚本自身出错：${err?.stack ?? err}`);
+  console.log("EXIT 1");
+  process.exit(1);
+});

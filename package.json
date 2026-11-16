@@ -17,7 +17,8 @@
     "cordis.patch.yml",
     "README.md",
     "tools/plugin-accept.mjs",
-    "tools/measure-heartbeat.mjs"
+    "tools/measure-heartbeat.mjs",
+    "tools/postrestart-verify.mjs"
   ],
   "keywords": [
     "deepseek-harness",

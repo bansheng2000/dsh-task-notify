@@ -702,11 +702,15 @@ INFO client attached 46720-1 ws="unknown" probe=null
 - 自查（会话正在跑时执行）：
 
   ```bash
-  node tools/postrestart-check.mjs --require-active
+  node tools/plugin-accept.mjs                    # 六项 + 能力等级，判「新代码在不在」
+  node tools/postrestart-verify.mjs --wait-jump 120 --wait-mounted 90
   ```
 
-  `clients === 0` 或 `degraded` 非空 → exit 6；`--require-active` 下 `running` 为空 → exit 5；
-  `--expect-running <sid>` 给的 sid 不在 `running` 里 → exit 4。
+  前一条的退出码见上面那节；`postrestart-verify.mjs` 是重启后**一次跑完整套**：宿主身份、
+  `plugin-accept` 的 RESULT、五个字段实值、重启后日志、`/mounted` 真 presence、`/jump` 真投递、
+  浮岛点击（等 `jump.seq` 涨）、挂载会话。它只读不写，**不会伪造 presence**；哪一项没拿到
+  真样本就写「未测 + 缺什么」并给 `EXIT 3`。
+  （`tools/postrestart-check.mjs` 是早期版本，只看 `recent` 字段在不在，已被上面两条取代。）
 
 ### 已知限制
 
@@ -729,6 +733,25 @@ INFO client attached 46720-1 ws="unknown" probe=null
 - **同一个进程里插件可能被挂多份，原因未定论**（2026-11-15 实测，桌面宿主 PID 39604）：一个 10 秒周期内 47821 收到 4 条心跳、`netstat` 里 4 条 ESTABLISHED 连接全属 39604，各份 `running` 分别是 `[]` / 2 个 sid / 3 个 sid / `[]`，5 个 sid 分散在不同份里。已经排除两件事：①不是配置重复声明（`profiles/desktop/package.json` 里 `dsh-task-notify` 只出现一次，`cordis.patch.yml` 只有一条 `- id: task-notify`）；②不是 workspace 数量对得上（`storages/workspace.json` 只登记了 2 个 workspace，实例却是 4 份）。4 份的 sid 集合**有重叠**（`session-40979…` 出现在 3 份里），按 workspace 分实例的话本该互斥，但本插件的 `running` 是全局订阅的，所以这条只能算弱证据。**结论：根因未定论**（按 workspace / 按会话·agent / 宿主重复加载，三种都可能），所以走进程级单例兜底，不依赖根因。重启后看 `/status.clientList` 的 `ws`/`probe` 就能定论：4 条的 `ws` 互不相同 = 按 workspace；`ws` 相同 = 重复加载，该往 DSH 侧报。
   未上单例的旧版（部署环境实测）代价很明确：读 `/status` 永远 `running: []`（被恰好没有会话的那份绑走了 47822），`/decision` 打不中真正持有 `pending` 的那份（回 `unknown-sid`）——之前那次「unknown-sid + unavailable」不是协议 bug，是抢端口。
 - **4 倍心跳流量：插件侧已实测压到 1 条流（2026-11-16）**。实测方式：`node tools/measure-heartbeat.mjs --clients 4` 在**一个真进程**里 attach 四份、真 socket 打 47821，10.5 秒只收到 2 条心跳（首拍 + 一个周期 = 每 10 秒 1 条），旧版同条件会是 8 条；`test/floatisle-fanout.test.mjs` 也钉住「同一 turn/start 只送 1 条、同一审批只建一张票」。生产侧现状：本机现役 hub 是 0.12.2（07:57 孤儿自愈时建立），`clients=4` 但 `eventsDeduped` 在涨、心跳只有一条流；验收跑 `node tools/plugin-accept.mjs`（看 `clientList` 与 `eventsDeduped`），再用 `node tools/probe-streams.mjs --seconds 42` 数 `heartbeats`（期望 ≈4）。
+- **装这个插件必须用 `file:` 依赖，别手工往 `node_modules` 里拷**（2026-11-16 实测踩过）。桌面 profile 原来的依赖是发布版
+  tarball（`file:C:/Users/LY/.dsh/plugins/dsh-task-notify-0.11.0.tgz`），19:06–19:08 有几轮别的插件的 `pnpm install`
+  （billion-context / dsh-memory-evolve / dsh-cost-meter / dsh-free-search），pnpm 按 tarball 把 `node_modules/dsh-task-notify`
+  整份冲回 0.11.0——`lib/floatisle.js` 还在（没人 import 的孤儿），`lib/index.js` 1344 行、`grep -c floatisle` = 0，
+  宿主重启后 `47821`/`47822` 都没有监听，而通知照旧能发（走的是 `index.js` 老路径），很容易误判「桥好了」。
+  现在的依赖写成 `"dsh-task-notify": "file:D:/文档/Bot/通知/src"`，并在 profile 目录用 DSH 自带 pnpm 装：
+
+  ```bash
+  ELECTRON_RUN_AS_NODE=1 "E:/Programs/DeepSeek Harness/DeepSeek Harness.exe" \
+    "C:/Users/LY/.dsh/dsh-runtimes/dsh-primary-runtime/dependencies/node/bin/../pnpm/bin/pnpm.mjs" install
+  ```
+
+  以后改完源码**不用 `cp`**，同一条 `pnpm install`（约 18 秒）会把 `file:` 依赖重新打一份进 `node_modules`；
+  但它是**拷贝**语义，改完不 install 就还是旧文件。
+- **旧宿主可能留下孤儿进程，且端口与 cmdline 会对不上**（台账备查，别顺手杀）：2026-11-16 19:08 那次重启后，
+  旧宿主 pid 19680 已退出，它的子进程 **pid 34552** 还活着（`DeepSeek Harness.exe`，跑 `dsh-cost-meter/lib/billion-context-preload.js`
+  → `billion-context/dist/index.js start --host 127.0.0.1 --port 18787`）。它的 cmdline 写 18787，实际 **LISTENING 在 18788**，
+  18787 无人监听，新宿主 48896 有 4 条 `ESTABLISHED → 18788` 连的正是它——**这是新宿主正在用的唯一一份 billion-context**，
+  杀掉会断当前所有会话的上下文管理。全机只有这一个 billion-context 进程，没有双份。
 - **多个 DSH 实例同时开着**：先绑上 47822 的那个实例独占决定通道，其它实例的会话会因 `unknown-sid` 答不上（这是实测踩到的坑，会让人误以为 `stale`/`unknown-sid` 判定错了）。要跑两个实例做实验，给其中一个改 `decisionPort`。
 - **审批不设超时**（`approvalHoldMs: 0`）：跟浏览器卡一样，没人答就一直挂着，直到有人答或会话被取消。想给个上限就把它设成毫秒数，到点按 `unavailable` 收摊。
 
@@ -744,5 +767,10 @@ package.json       main=lib/index.js, exports./client=lib/client.js, dsh.bundle.
 README.md          本文件
 test/selftest.mjs  服务端自检（54 项断言）
 test/client.mjs    设置卡片自检（假 window + 假 react，渲染成纯对象树断言；含按钮点击、字段/工作区勾选写回、桥失败的回归用例，11 组）
-test/floatisle.test.mjs  浮岛桥自检（假 ctx + 假浮岛接收端，28 项断言：四类事件、心跳 running、审批赛跑两个方向、token 一次性、abort、error 码、跳转队列）
+test/floatisle.test.mjs  浮岛桥自检（假 ctx + 假浮岛接收端，29 项断言：四类事件、心跳 running、审批赛跑两个方向、token 一次性、abort、error 码、跳转队列）
+test/floatisle-presence.test.mjs  presence 与定向 jump 自检（9 项：不合并、脏形状、只在变化时进 /event、forYou/ack/冒充、退 focused、resolvedVia/not-found/not-yet-seen）
+tools/plugin-accept.mjs  新代码加载验收（六项 + 能力等级，退出码 0/2/5/6/7）
+tools/postrestart-verify.mjs  重启后一次跑完（宿主身份 / 验收 RESULT / 五字段 / 日志 / presence / jump / 点击 / 挂载会话；只读，缺样本给 EXIT 3）
+tools/measure-heartbeat.mjs   心跳条数实测（4 份 attach 时 10 秒应 1 条）
+tools/probe-streams.mjs       只读探针：数 47821 上的心跳与 running 分组
 ```
