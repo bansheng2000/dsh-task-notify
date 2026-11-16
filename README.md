@@ -533,12 +533,17 @@ node tools/plugin-accept.mjs            # 六项一次出：version / clients(+�
 node tools/plugin-accept.mjs --expect-running <sid>
 ```
 
-它会打 `degraded`/`logFile` 在不在（判新代码）、`clients` 与 `clientsLive`（判桥还在收事件）、`clientList` 全量
+它会先按**能力等级**报（`[1/6]` 逐字段打表：`degraded` / `logFile` / `clientsLive` / `clientList[].stale` / `pending[].clientId`）：
+`0.12.4` 全齐 = stale/clientsLive/clientId 三项验收可用；`0.12.1~0.12.3` 只有 `degraded` = 本轮验收无效；
+`pre-0.12.1` 一个都没有 = 判旧代码、退出 6。**缺字段时 `RESULT` 只会写「兜底通过：… 本轮验收无效」，不会写「新代码在跑」**——
+0.12.2/0.12.3 的 hub 恰恰缺 `clientsLive`/`stale`/`clientId`，拿它的 EXIT 0 当「已验证」是错的。
+
+然后打 `clients` 与 `clientsLive`（判桥还在收事件）、`clientList` 全量
 （`id/since/ws/probe/probeError/lastActivityAt/stale/events/runningSids` 一个不省）+ 按 `ws`/`probe` 分组
 （用来给「4 份 apply」定案）、`running` 全文、`degraded` 必须 `null`、
-以及 `floatisle.log` 今天有没有 `client attached` 行（打印原文，优先贴本进程 pid 那一行）。退出码：`0` 通过 / `2` 端口不通 /
-`5` running 空 / `6` 新代码没上（无 `degraded`/`logFile`）、degraded 非空、clients=0、`clientsLive` 少于 `clients`（有会话在跑时）
-或票上的 `clientId` 对不上 / `7` 日志缺失或今天没有 attach 行。
+以及 `floatisle.log` 今天有没有 `client attached` 行（打印原文，优先贴本进程 pid 那一行）。退出码：`0` 通过
+（含「兜底通过但本轮无效」）/ `2` 端口不通 / `5` running 空 / `6` 新代码完全没上（无 `degraded`/`logFile`）、degraded 非空、
+clients=0、`clientsLive` 少于 `clients`（有会话在跑时）或票上的 `clientId` 对不上 / `7` 日志缺失或今天没有 attach 行。
 
 两处口径（2026-11-16 按 Chief 要求加）：
 

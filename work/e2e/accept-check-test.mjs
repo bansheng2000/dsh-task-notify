@@ -177,7 +177,7 @@ const cases = [
     { code: 0, has: ["注：当前没有会话在跑，空闲超过 clientStaleAfterMs 后 stale 属预期，不算失败。"] },
   ],
   [
-    "旧代码（无 clientsLive）→ 兼容兜底文案写明不代表都活着",
+    "旧代码（无 clientsLive/degraded）→ 判旧代码、退出 6",
     (() => {
       const s = statusOf({});
       delete s.clientsLive;
@@ -185,7 +185,42 @@ const cases = [
       delete s.logFile;
       return s;
     })(),
-    { code: 6, has: ["这是兼容兜底，按全部算活，**不代表这些 client 真的都活着**"] },
+    {
+      code: 6,
+      has: ["能力等级 = pre-0.12.1", "本 hub 没有 clientsLive：兼容兜底，按全部算活，**不代表这些 client 真的都活着**"],
+      hasNot: ["新代码在跑"],
+    },
+  ],
+  [
+    "部分新字段（有 degraded、无 clientsLive）→ 0 但必须写明本轮验收无效",
+    (() => {
+      const s = statusOf({});
+      delete s.clientsLive;
+      return s;
+    })(),
+    {
+      code: 0,
+      has: [
+        "能力等级 = 0.12.1~0.12.3",
+        "→ stale / clientsLive / clientId 验收不可用（该 hub 没有这些字段，本轮验收无效）",
+        "RESULT 兜底通过：hub 是 0.12.1~0.12.3",
+        "相关验收本轮无效",
+      ],
+      hasNot: ["新代码在跑"],
+    },
+  ],
+  [
+    "部分新字段 + 有待批票（无 clientId 字段）→ 只打本轮无效，不判失败",
+    (() => {
+      const s = statusOf({ pending: [{ sid: "session-abc", token: "call_9", tool: "pwsh" }] });
+      delete s.clientsLive;
+      return s;
+    })(),
+    {
+      code: 0,
+      has: ["本 hub 没有 clientsLive/clientId（0.12.1~0.12.3），clientId 关联校验本轮无效。"],
+      hasNot: ["FAIL pending"],
+    },
   ],
 ];
 

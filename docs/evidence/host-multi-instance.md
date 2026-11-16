@@ -182,7 +182,13 @@ INFO  listening on http://127.0.0.1:47826
 1. `pending[].clientId` 必须存在，且能在 `clientList` 里找到同 `id` 那条；找不到直接判失败（退出码 6），不接受「旧字段名/格式不同」；
 2. `clients` 与 `clientsLive` 两个数都打，`clients === clientsLive` 才算干净；不等就打差值（几条 stale）与那几条的 `lastActivityAt`，有会话在跑时判失败。
 
-脚本自测：`node work/e2e/accept-check-test.mjs`（7 个形状，含票缺 `clientId`、`clientId` 不在 `clientList`、`clients≠clientsLive` 两种、旧代码兜底文案），7/7 pass。
+脚本自测：`node work/e2e/accept-check-test.mjs`（9 个形状，含票缺 `clientId`、`clientId` 不在 `clientList`、`clients≠clientsLive` 两种、旧代码、以及「有 `degraded` 无 `clientsLive` 的部分字段 hub」两种），9/9 pass。
+
+**能力分层（2026-11-16 补，验收脚本不许用一个「新代码」概括）**：`[1/6]` 逐字段打表 `degraded` / `logFile` /
+`clientsLive` / `clientList[].stale` / `pending[].clientId`，再给等级：`0.12.4` 全齐（三项验收可用）、
+`0.12.1~0.12.3` 只有 `degraded`（**本轮验收无效**）、`pre-0.12.1` 全无（判旧代码、退出 6）。
+缺字段时结论行只写「兜底通过：… 本轮验收无效」，不写「新代码在跑」——0.12.2/0.12.3 的 hub 正是缺 `clientsLive`/`stale`/`clientId` 的那种，
+拿它的 `EXIT 0` 当「已验证」是错的。退出码仍给 0（老 hub 不阻塞），判断留给结论行。
 
 ## 5. 要 DSH 侧回答的问题（报障模板）
 
