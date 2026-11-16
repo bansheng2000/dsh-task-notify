@@ -252,6 +252,77 @@ test("没有 visible 页面就退到 focused；一个都没有才报 no-page", a
   assert.equal(focused.body.deliveredTo, "page-a", JSON.stringify(focused.body));
 });
 
+test("跳到页面已经挂着的会话：直接判 already-mounted 并写 lastAckAt，不许排队", async () => {
+  // 真机踩过（2026-11-17 06:24，pid 30468）：页面 mounted 就是目标 sid 时，pickTarget 排除它
+  // → queued，认领处又排除同 sid 的页面 → 30 秒 TTL 静默清掉，调用方永远等不到 ack。
+  await presence({ clientId: "page-a", visible: true, focused: true, mountedSessionId: "session-1" });
+  const before = (await readJson("GET", "/status")).body.stats.jumpsApplied;
+  const same = await jump({ sid: "session-1" });
+  assert.equal(same.body.ok, true, JSON.stringify(same.body));
+  assert.equal(same.body.deliveredTo, "page-a", "已经挂着这条 sid 的页面就是落地目标");
+  assert.equal(same.body.reason, "already-mounted");
+  assert.equal(same.body.queued, false);
+  assert.equal(typeof same.body.deliveredAt, "string");
+
+  const status = await readJson("GET", "/status");
+  assert.equal(status.body.stats.jumpsApplied, before + 1, "already-mounted 也算落地，applied 要涨");
+  assert.notEqual(status.body.jump.lastAckAt, null, "lastAckAt 必须写，不能留 null");
+  assert.equal(status.body.jump.lastReason, "already-mounted");
+  assert.equal(status.body.jump.sid, null, "already-mounted 不进队列");
+});
+
+test("负向：把 already-mounted 分支关掉（变异），必须回到 queued:true / deliveredTo:null", async () => {
+  await presence({ clientId: "page-a", visible: true, focused: true, mountedSessionId: "session-1" });
+  process.env.TASK_NOTIFY_DISABLE_ALREADY_MOUNTED = "1";
+  try {
+    const mutated = await jump({ sid: "session-1" });
+    assert.equal(mutated.body.deliveredTo, null, "关掉分支后不该再有 deliveredTo");
+    assert.equal(mutated.body.queued, true, "关掉分支后退回排队 —— 这正是线上那个 bug 的形状");
+  } finally {
+    delete process.env.TASK_NOTIFY_DISABLE_ALREADY_MOUNTED;
+  }
+  // 恢复后立刻能投，证明前面的 queued 确实是那条分支造成的。
+  const fixed = await jump({ sid: "session-1" });
+  assert.equal(fixed.body.reason, "already-mounted");
+});
+
+test("负向：目标页面不存在 → 排队；TTL 到期记 expired（不是静默置空）", async () => {
+  // 唯一的一页即使挂着别的会话，也不 visible/focused → 没有候选
+  await presence({ clientId: "page-a", visible: false, focused: false, mountedSessionId: "session-1" });
+  await startTurn("session-ttl");
+  const queued = await jump({ sid: "session-ttl" });
+  assert.equal(queued.body.queued, true, JSON.stringify(queued.body));
+  assert.equal(queued.body.deliveredTo, null);
+
+  // 负向：TTL 设 0，下一次轮询就必须立刻过期并留结构化痕迹
+  process.env.TASK_NOTIFY_JUMP_TTL_MS = "0";
+  try {
+    await sleep(5);
+    const polled = await readJson("GET", `/_task-notify/jump?clientId=page-x`);
+    if (process.env.DEBUG_POLL) console.log("POLLBODY", JSON.stringify(polled));
+    assert.equal(polled.body.sid, null);
+    const status = await readJson("GET", "/status");
+    assert.equal(status.body.jump.sid, null);
+    assert.equal(status.body.jump.lastReason, "expired");
+    assert.notEqual(status.body.jump.lastExpired, null, "expired 必须是结构化字段，不能只把 sid 置空");
+    assert.equal(status.body.jump.lastExpired.sid, "session-ttl", "要能看出是哪条跳转过期了");
+    assert.equal(status.body.jump.lastExpired.ttlMs, 0);
+    assert.ok(status.body.stats.jumpsExpired >= 1);
+  } finally {
+    delete process.env.TASK_NOTIFY_JUMP_TTL_MS;
+    // 还原成可见页面，后面的用例还要用
+    await presence({ clientId: "page-a", visible: true, focused: true, mountedSessionId: "session-1" });
+  }
+});
+
+test("有别的页面可用时，优先投给没挂着这条 sid 的", async () => {
+  await presence({ clientId: "page-a", visible: true, focused: true, mountedSessionId: "session-1" });
+  await presence({ clientId: "page-b", visible: true, focused: false, mountedSessionId: "session-other" });
+  const result = await jump({ sid: "session-1" });
+  assert.equal(result.body.deliveredTo, "page-b", "page-a 已经在看这条会话，先让它旁边的页面切");
+  assert.equal(result.body.reason, "delivered");
+});
+
 test("sid 校验：历史会话走 ctx.sessions 也能跳；真没有 vs 问不到要分开", async () => {
   const history = await jump({ sid: HISTORY_SID });
   assert.equal(history.body.ok, true, JSON.stringify(history.body));

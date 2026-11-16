@@ -459,7 +459,7 @@ curl -s http://127.0.0.1:47822/status | head -c 400
 
 | 路径 | body | 回 |
 | --- | --- | --- |
-| `POST /jump` | `{"sid"}`；可选 `{"targetClientId"}`（测试/人工指定） | `{"ok":true,"seq","deliveredTo","deliveredAt","resolvedVia","queued"}` / `{"ok":false,"error":"no-page"\|"not-found"\|"not-yet-seen"\|"no-such-client","message"}` |
+| `POST /jump` | `{"sid"}`；可选 `{"targetClientId"}`（测试/人工指定） | `{"ok":true,"seq","deliveredTo","deliveredAt","resolvedVia","queued","reason"}`；`reason` ∈ `delivered` \| `already-mounted` \| `queued` / `{"ok":false,"error":"no-page"\|"not-found"\|"not-yet-seen"\|"no-such-client","message"}` |
 | `POST /decision` | `{"sid","decision":"allow"\|"deny","token"}` | `{"ok":true,"outcome"}` / `{"ok":false,"error":"stale"\|"not-pending"\|"unknown-sid"\|"internal","message"}` |
 | `POST /_task-notify/presence`（别名 `/presence`） | `{"clientId","visible","focused","mountedSessionId","reportedAt"?}` | `{"ok":true,"clientId","receivedAt"}` / `{"ok":false,"error":"bad-presence","message"}` |
 | `GET /_task-notify/mounted`（别名 `/mounted`） | — | `{"ok":true,"ts","count","clients":[…]}`，每页一条、永不合并 |
@@ -486,9 +486,15 @@ curl -s http://127.0.0.1:47822/status | head -c 400
 
 浮岛的 F2 硬要求是「点了没跳」不许再靠 `ok:true` 猜。所以跳转拆成三步，每一步都有可核对的字段：
 
-1. **服务端挑页**：页面每 15 秒（以及 visible/focused/挂载变化时）上报 presence。`/jump` 只投给**新鲜**（60 秒内）且 `mountedSessionId !== sid` 的页面，优先级 `visible && focused` → `visible` → `focused`，同档取最近上报的那页。响应里的 `deliveredTo` 是**投给了谁**，`queued:true` 表示「有页面但都不合适，先排队」。
+1. **服务端挑页**：页面每 15 秒（以及 visible/focused/挂载变化时）上报 presence。`/jump` 先投给**新鲜**（60 秒内）且 `mountedSessionId !== sid` 的页面，优先级 `visible && focused` → `visible` → `focused`，同档取最近上报的那页。响应里的 `deliveredTo` 是**投给了谁**，`queued:true` 表示「有页面但都不合适，先排队」。
+1b. **目标已经在某页前台**（`mountedSessionId === sid` 且 visible/focused）：直接判 `reason:"already-mounted"`、回 `deliveredTo`、写 `jump.lastAckAt`、`jumpsApplied += 1`，**不排队**。2026-11-17 的 bug 就是漏了这一档：唯一在线页面正好挂着目标会话 → 候选被 `!== sid` 过滤成空 → 进队列 → 认领方用同一个条件 → 30 秒 TTL 后静默置空，`jumps=3 jumpsQueued=3 jumpsApplied=0`。
+1c. **队列 TTL 到期**（默认 30 秒，`TASK_NOTIFY_JUMP_TTL_MS` 可覆盖）不再只是把 `sid` 置空：`/status.jump.lastExpired` 记结构化 `{seq,sid,targetClientId,at,expiredAt,ttlMs}`，同时 `jump.lastReason:"expired"`、`stats.jumpsExpired += 1`、日志一行 `jump sid=… seq=… expired reason=no-claim ttlMs=…`。
 2. **页面确认自己是不是目标**：页面轮询 `GET /_task-notify/jump?clientId=…`，非目标页拿到 `forYou:false`、`sid:null`（不会误切别人的当前会话）。
 3. **真切了才计数**：页面 `openSession` 成功后才 `POST /_task-notify/jump-ack`，hub 此时才 `stats.jumpsApplied += 1`。`deliveredTo` 只证明「派给了谁」，`jumpsApplied` 才证明「页面确认切过去了」。
+
+`/status.jump` 的排障字段：`lastReason`（`delivered|already-mounted|queued|expired`）、`lastDeliveredTo`（最近一次判给了谁，`already-mounted` 时 `targetClientId` 会清空，看这个）、`lastAckAt`（页面回执/hub 判落地的时间）、`lastExpired`（见 1c）。
+
+两个**只给测试用**的环境变量（生产别设）：`TASK_NOTIFY_JUMP_TTL_MS=0` 让排队跳转立刻过期（验 expired 分支）；`TASK_NOTIFY_DISABLE_ALREADY_MOUNTED=1` 关掉 1b（负向：必须回到 `queued:true`）。两条都有对应单测：`test/floatisle-presence.test.mjs` 的「负向：把 already-mounted 分支关掉」「负向：目标页面不存在 → 排队；TTL 到期记 expired」。
 
 `sid` 的两种失败必须分开：`not-found`（DSH 确实没有这个会话）、`not-yet-seen`（问不到 DSH 的会话库，不知道有没有）——前者是用户点错了，后者是桥的问题，别混。插件没订阅到的**历史会话**会走 `ctx.sessions` 二次解析（`resolvedVia:"sessions"`），所以重启前的旧会话也能跳。
 

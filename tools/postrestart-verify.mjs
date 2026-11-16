@@ -146,6 +146,18 @@ function established(port) {
   }
 }
 
+/** 47821 上的 TIME_WAIT 条数：短连接发完事件就会留下一条，是「事件在动」的可靠痕迹。 */
+function timeWaitCount(port) {
+  try {
+    const out = execFileSync("netstat", ["-ano"], { encoding: "utf8", windowsHide: true });
+    return out
+      .split(/\r?\n/)
+      .filter((l) => l.includes("TIME_WAIT") && new RegExp(`[:.]${port}\\s`).test(l)).length;
+  } catch {
+    return 0;
+  }
+}
+
 /** netstat 行的最后一列就是 pid。 */
 function pidOf(line) {
   const m = line.match(/(\d+)$/);
@@ -224,11 +236,18 @@ async function main() {
   if (deOwners.length && st.pid && !deOwners.includes(String(st.pid))) {
     console.log(`⚠ 47822 的 LISTENING pid=${deOwners.join(",")} 与 /status.pid=${st.pid} 不一致`);
   }
-  // 「宿主发事件的对端」与「浮岛接收端」是不是同一个：宿主都会向 47821 建 ESTABLISHED 连接，
-  // 这里只证明连接确实由 /status.pid 这个进程发往 47821，且 47821 的 listener 不是它自己。
+  // 「宿主发事件的对端」与「浮岛接收端」是不是同一个。注意：事件是**每条一次短连接 POST**，
+  // 所以 47821 上 ESTABLISHED 常态就是 0 条；真正的活性证据是 TIME_WAIT 在涨，不是必须有长连。
   const evConns = established(47821);
   const evOwners = [...new Set(evConns.map((l) => pidOf(l)).filter(Boolean))];
-  console.log(`47821 ESTABLISHED 连接 ${evConns.length} 条，对端 pid = ${evOwners.length ? evOwners.join(",") : "(无)"}`);
+  const tw1 = timeWaitCount(47821);
+  await sleep(2000);
+  const tw2 = timeWaitCount(47821);
+  console.log(`47821 ESTABLISHED 连接 ${evConns.length} 条（短连接架构，0 条是常态，不是故障），对端 pid = ${evOwners.length ? evOwners.join(",") : "(无)"}`);
+  console.log(`47821 TIME_WAIT：${tw1} → ${tw2}（2 秒内增量 ${tw2 - tw1}；有事件在发时应该涨，全静默时 0 也正常）`);
+  if (tw2 - tw1 > 0 && evPid !== null) {
+    console.log(`事件通道在动：这 2 秒里有新的短连接打到 47821 的 pid=${evPid}（${evImage ?? "镜像未知"}）`);
+  }
   if (evOwners.length && st.pid && !evOwners.includes(String(st.pid))) {
     console.log(`⚠ /status.pid=${st.pid} 不在 47821 的已连接 pid 里——事件可能不是你正在看的这个宿主发的`);
   }
