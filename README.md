@@ -600,9 +600,20 @@ clients=0、`clientsLive` 少于 `clients`（有会话在跑时）或票上的 `
   （`--expect-running` 同样宽限）。
 
 
-`/jump` 仍然只登记不聚焦
+`/jump` 的三步（挑页 → 目标页轮询 → ack）见上面「反向」那节。补一条实测（2026-11-16，真 DSH `notifytest` 单实例 + 假浮岛收 47821，脚本 `work/e2e/verify-jump.sh`，原始输出 `work/e2e/verify-jump/`）：
 
-跳转不是服务端能直接做的事（界面在浏览器里），所以 `/jump` 只是把 sid 记进待跳队列，由 `lib/client.js` 每 3 秒轮询 `GET /_task-notify/jump` 消费后调 `openSession` 切过去，延迟上限就是 3 秒。因此 `/jump` 的 `ok:true` 含义是**已排队且确认有页面在轮询**；页面没开着（30 秒内没有轮询）就回 `ok:false` / `internal`，不假装跳了。
+```
+presence ×2 → /mounted count:2（page-other 在前，按最近上报倒序）
+/jump → {"ok":true,"seq":1,"deliveredTo":"page-e2e","resolvedVia":"events","queued":false}
+非目标页 → {"forYou":false,"sid":null,"targetClientId":"page-e2e"}
+目标页   → {"forYou":true,"sid":"session-c806e3c4-…"}
+冒充回执 → {"ok":false,"error":"not-target"}
+真回执   → {"ok":true,"jumpsApplied":1}，随后 jump.sid:null
+不存在的 sid → {"ok":false,"error":"not-found"}（真 ctx.sessions 在，不是 not-yet-seen）
+浮岛收到 → {"type":"presence","clientId":"page-e2e","visible":true,"focused":true,"mountedSessionId":null,"ts":…}
+```
+
+**未测**：浏览器里的真页面（`lib/client.js` 的 fetch 走真 webServer 路由）、鼠标真点浮岛任务行。上面那个 curl 冒充的是页面这一侧。
 
 `{"ok":true}` 的含义是**决定已注入 DSH 并落定**（等瀑布真的把结果返回去了才回），不是「我收到了」。注入失败必须 `ok:false`；浮岛 1 秒超时会显示「超时」，与「被拒(stale)」分开。
 
