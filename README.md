@@ -1,5 +1,9 @@
 # dsh-task-notify
 
+**版本号格式**：`YYMMDD.HH.MM`，例如 `261117.08.09`（2026-11-17 08:09）。`package.json` 里写三段无前导零的等价形式 `261117.8.9`（npm/Tauri 只认三段数字 semver，四段会被判非法），两者一一对应，展示/台账/文档一律用 `261117.08.09`。
+
+> 旧编号（`0.11.x` ~ `0.13.2`）在历史记录里保留原名，不要反推映射：`0.13.2` 与本文件里的 `261117.08.09` 是**同一份代码**的两个名字；`0.13.0` / `0.13.1` 是更早的版本，没有日期版等价名。
+
 任务完成 / 失败 / 取消时，通过 `@xmanrui/dsh-im` 推通知，支持**多渠道、多账户**同时投递。
 
 - **判定来源**：事件订阅 `session/event` 的 `turn/end`，零轮询，**覆盖全部工作区的全部会话**。
@@ -489,7 +493,7 @@ curl -s http://127.0.0.1:47822/status | head -c 400
 1. **服务端挑页**：页面每 15 秒（以及 visible/focused/挂载变化时）上报 presence。`/jump` 先投给**新鲜**（60 秒内）且 `mountedSessionId !== sid` 的页面，优先级 `visible && focused` → `visible` → `focused`，同档取最近上报的那页。响应里的 `deliveredTo` 是**投给了谁**，`queued:true` 表示「有页面但都不合适，先排队」。
 1b. **目标已经在某页前台**（`mountedSessionId === sid` 且 visible/focused）：直接判 `reason:"already-mounted"`、回 `deliveredTo`、写 `jump.lastAckAt`、`jumpsApplied += 1`，**不排队**。2026-11-17 的 bug 就是漏了这一档：唯一在线页面正好挂着目标会话 → 候选被 `!== sid` 过滤成空 → 进队列 → 认领方用同一个条件 → 30 秒 TTL 后静默置空，`jumps=3 jumpsQueued=3 jumpsApplied=0`。
 1c. **队列 TTL 到期**（默认 30 秒，`TASK_NOTIFY_JUMP_TTL_MS` 可覆盖）不再只是把 `sid` 置空：`/status.jump.lastExpired` 记结构化 `{seq,sid,targetClientId,at,expiredAt,ttlMs}`，同时 `jump.lastReason:"expired"`、`stats.jumpsExpired += 1`、日志一行 `jump sid=… seq=… expired reason=no-claim ttlMs=…`。
-1d. **岛上的落点（0.13.2）**：投递成功（`delivered` / `already-mounted` / 页面认领 `queued-claim`）后再向浮岛 `POST http://<eventHost>:47821/jump`，body **只有** `{"sid":…}`；回包归一成 `/status.jump.island = {sid,source,at,ok,status,found,scrolled,row,reason,ms}`（`source` ∈ `delivered|already-mounted|queued-claim`，`reason` 取岛自己的词，如 `ok`/`not-listed`，不可达是 `unreachable`，超时 1500ms）。
+1d. **岛上的落点（261117.08.09）**：投递成功（`delivered` / `already-mounted` / 页面认领 `queued-claim`）后再向浮岛 `POST http://<eventHost>:47821/jump`，body **只有** `{"sid":…}`；回包归一成 `/status.jump.island = {sid,source,at,ok,status,found,scrolled,row,reason,ms}`（`source` ∈ `delivered|already-mounted|queued-claim`，`reason` 取岛自己的词，如 `ok`/`not-listed`，不可达是 `unreachable`，超时 1500ms）。
    `stats.islandJumpsAttempted` 只数**我们出站打到 47821 的次数**，入站 `/jump` 一律不碰它：岛上「这个会话已经在前台」时它自己短路、不回 HTTP，所以我们只能看到自己那次 POST 的应答（`reason` 取岛的词，如 `already-open`，此时 `found/scrolled/row` 记 `null`，不编 `false`）。
    **岛上这一跳是加分项，不是投递的前提**：47821 不可达、超时、回 4xx/5xx 或 `found:false` 时，`/jump` 自己的回包仍是 `ok:true`（浏览器已经 ack），只在 `island.ok=false` + `reason` 里如实记；`stats.islandJumpsAttempted/islandJumpsOk/islandJumpsFailed` 单独计数，不混进 `jumpsApplied`。
    实测边界：岛对**它自己列表里没有的行**回 `{"found":false,"reason":"not-listed","ok":true}`，此时 `island.ok` 仍为 `true`（岛正常回答了）；`row` 只在岛已有该行时有值（形如 `dsh:session-…`）。
@@ -656,7 +660,7 @@ presence ×2 → /mounted count:2（page-other 在前，按最近上报倒序）
 | 事实 | 状态 | 样本来源 |
 |---|---|---|
 | 岛上点任务行 → 我们收到 `POST /jump` 并投递 | ✅ 已验 | **用户真手点**；岛端日志 `agent-jump.log`：`delivered \| POST /jump sid=session-ef0dafbc-… \| status=200 \| {"ok":true,"seq":7,…,"reason":"delivered"} \| delivered in 2 ms`；同一文件还有 `already-open \| status=- \| 1 ms`（点的是已在前台的会话，岛短路没发 HTTP）。这是 **0.13.1 的入站链路**（岛 → `47822` → 投递 → 页面 ack） |
-| 0.13.2 转发拿到真落点（`found=true/scrolled=true/row=dsh:session-…`） | ✅ 已验 | **合成页面 + 真 sid + 真浮岛**：`work/e2e/island-forward-real.mjs`（`clientId:"page-real-row"` 由脚本 POST，sid 由假 ctx 的 sessions store 认，`resolvedVia:"sessions"`）；原始值见 `work/e2e/verify-island-forward/NOTE.md`。**不是真页面样本** |
+| 261117.08.09 转发拿到真落点（`found=true/scrolled=true/row=dsh:session-…`） | ✅ 已验 | **合成页面 + 真 sid + 真浮岛**：`work/e2e/island-forward-real.mjs`（`clientId:"page-real-row"` 由脚本 POST，sid 由假 ctx 的 sessions store 认，`resolvedVia:"sessions"`）；原始值见 `work/e2e/verify-island-forward/NOTE.md`。**不是真页面样本** |
 | 真页面 + 0.13.2 转发 | ⬜ 未测 | 等宿主内存换成 0.13.2；真页面那一档目前只有 Chief 侧 0.13.1 的 `seq=7 reason=delivered` 样本 |
 
 `{"ok":true}` 的含义是**决定已注入 DSH 并落定**（等瀑布真的把结果返回去了才回），不是「我收到了」。注入失败必须 `ok:false`；浮岛 1 秒超时会显示「超时」，与「被拒(stale)」分开。
