@@ -359,6 +359,34 @@ async function main() {
     note("presence", "0 条：浏览器页面没上报（新 client bundle 没加载 / 页面没刷新 / 没有打开的 GUI 页面）");
   }
 
+  /**
+   * 打 /status.jump.island（261117.08.09 起才有）。
+   * 要点：岛端失败**不改投递成败** —— 这里只照实打，不据此判失败。
+   */
+  async function reportIsland(tag) {
+    const snapshot = await getJson(STATUS_URL);
+    const island = snapshot.json?.jump?.island;
+    const stats = snapshot.json?.stats;
+    if (island === undefined) {
+      console.log(`${tag} /status 里没有 jump.island 字段（旧代码，早于 261117.08.09）`);
+      return null;
+    }
+    if (island === null) {
+      console.log(`${tag} /status.jump.island = null（本进程还没发过转发：没投递成功或还没人点）`);
+    } else {
+      console.log(`${tag} /status.jump.island = ${JSON.stringify(island)}`);
+      console.log(
+        `${tag} 注：岛端失败不改投递成败 —— ok=${island.ok} 只说「岛有没有接住这次跳行」，不影响 /jump 已投给页面/已 ack 的结论；reason=${island.reason}`,
+      );
+    }
+    if (stats) {
+      console.log(
+        `${tag} stats.islandJumpsAttempted=${stats.islandJumpsAttempted ?? "n/a"} ok=${stats.islandJumpsOk ?? "n/a"} failed=${stats.islandJumpsFailed ?? "n/a"}`,
+      );
+    }
+    return island ?? null;
+  }
+
   // [5] /jump 用真 sid
   hr("[5] /jump（用 running 里的真 sid）");
   const running = Array.isArray(st.running) ? st.running : [];
@@ -401,6 +429,9 @@ async function main() {
       } else {
         note("/jump 投递", `queued=${r.json.queued} 且没有目标页（deliveredTo=${r.json.deliveredTo ?? "null"}）`);
       }
+      // 转发是异步的（fire-and-forget），等它写进 /status.jump.island 再打；失败也照打，不判失败。
+      await sleep(1200);
+      await reportIsland("[5]");
     }
   }
 
@@ -451,6 +482,9 @@ async function main() {
   } else {
     note("浮岛点击", "没加 --wait-jump，本轮不等真点击");
   }
+  // 点击若来自「页面认领队列」，也会触发一次转发（source=queued-claim）；不管有没有点击都照实打。
+  await sleep(800);
+  await reportIsland("[6]");
 
   // [7] 挂载会话
   hr("[7] 挂载会话（/mounted 里 mountedSessionId 非 null）");

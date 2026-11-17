@@ -446,5 +446,10 @@ test("转发 47821：浮岛不可达 → 投递仍成功，island.ok=false reaso
   const islandView = await waitIsland((one) => one !== null && one.ok === false && one.reason === "unreachable");
   assert.equal(islandView.ok, false);
   assert.equal(islandView.reason, "unreachable");
+  assert.equal(islandView.status, null, "连不上就没有 HTTP 状态，记 null 不是 0 也不是 200");
   assert.equal(islandView.found, null);
+  assert.equal(islandView.scrolled, null);
+  assert.equal(islandView.row, null);
+  assert.equal(typeof islandView.error, "string", "要带上原始错误文本，方便判 ECONNREFUSED 还是 timeout");
+  assert.equal(islandView.source, "already-mounted", "source 照记，说明是哪条路径触发的转发");
 });
