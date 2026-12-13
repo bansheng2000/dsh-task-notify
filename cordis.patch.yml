@@ -44,28 +44,20 @@
             reason: true
             sessionId: false
             time: false
-          # 投递目标列表：一条通知扇出到全部目标。三者都取自 dsh-im：
-          #   channel  = dsh-im 的渠道名（weixin / telegram / slack / email / ...）
-          #   botId    = dsh-im 里的「账户」，形如 wx_<24 hex>
-          #   targetId = dsh-im 里的收件目标，形如 tgt_<16 hex>
+          # 投递目标列表：一条通知扇出到全部目标。字段名沿用旧的三个，语义已归一到飞书：
+          #   channel  = 恒为 feishu（旧值 weixin/telegram/... 已移除，留着只会被跳过并计数）
+          #   botId    = 飞书应用 app_id，形如 cli_<16 hex>（卡片里「在线账户」直接给这个值）
+          #   targetId = 会话 id，形如 oc_<32 hex>（卡片「选收件人」可直接拉列表选）
           #   enabled  = 这一条开不开；false 只是停用它，其它目标照发（按通道 + 账户粒度启停）
-          # 留空 = 未绑定，跳过并计数（见 /_task-notify/status，含哪些通道有账户）。
+          # 留空 = 未绑定，跳过并计数（见 /_task-notify/status 的 transport / channels）。
           targets:
-            - channel: weixin
+            - channel: feishu
               botId: ""
               targetId: ""
               enabled: true
-            # - channel: telegram
-            #   botId: ""
-            #   targetId: ""
-            #   enabled: true
           # 按工作区覆盖目标列表。键可以是完整 cwd，也可以只写工作区目录名。
           # workspaces:
           #   ziyongchajian:
-          #     - channel: weixin
-          #       botId: wx_0123456789abcdef01234567
-          #       targetId: tgt_1a2b3c4d5e6f7890
-          #   "E:/文档/deepseek-harness/default-workspace":
-          #     - channel: slack
-          #       botId: sl_0123456789abcdef01234567
-          #       targetId: tgt_0f1e2d3c4b5a6978
+          #     - channel: feishu
+          #       botId: cli_0123456789abcdef
+          #       targetId: oc_0123456789abcdef0123456789abcdef

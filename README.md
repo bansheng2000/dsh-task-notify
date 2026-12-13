@@ -1,31 +1,31 @@
 # dsh-task-notify
 
-**版本号格式**：`YYMMDD.HH.MM`，例如 `261117.08.09`（2026-11-17 08:09）。`package.json` 里写三段无前导零的等价形式 `261117.8.9`（npm/Tauri 只认三段数字 semver，四段会被判非法），两者一一对应，展示/台账/文档一律用 `261117.08.09`。
+**版本号格式**：`YYMMDD.HH.MM`，例如 `261213.21.34`（2026-12-13 21:34）。`package.json` 里写三段无前导零的等价形式 `261213.21.34`（npm/Tauri 只认三段数字 semver，四段会被判非法），两者一一对应，展示/台账/文档一律用 `261213.21.34`。
 
 > 旧编号（`0.11.x` ~ `0.13.2`）在历史记录里保留原名，不要反推映射：`0.13.2` 与本文件里的 `261117.08.09` 是**同一份代码**的两个名字；`0.13.0` / `0.13.1` 是更早的版本，没有日期版等价名。
 
-任务完成 / 失败 / 取消时，通过 `@xmanrui/dsh-im` 推通知，支持**多渠道、多账户**同时投递。
+任务完成 / 失败 / 取消时，通过**飞书**推通知（`lark-cli`，bot 身份），支持**多目标**扇出。
 
 - **判定来源**：事件订阅 `session/event` 的 `turn/end`，零轮询，**覆盖全部工作区的全部会话**。
-- **投递通道**：复用 dsh-im 已有的渠道与账户配置（`ctx.dshIm.send`），不新建任何通道。
-- **多渠道**：一条通知扇出到 `targets` 列表里的每一个目标（渠道 + 账户 + 收件目标），某个目标失败不影响其它目标。
-- **按通道 + 账户启停**：每个目标自带 `enabled`；`false` 只停用它，其它目标照发。状态路由顺手列出**哪些通道有账户**（`channels`）。
+- **投递通道**：复用本机已授权的飞书 CLI（`lark-cli`；账号与授权由 DSH 自带的 `@deepseek-ai/dsh-feishu` 插件托管），以 bot 身份把消息发进你指定的会话。本插件**不再依赖任何 IM 网关插件**。
+- **多目标**：一条通知扇出到 `targets` 列表里的每一个目标（会话 id），某个目标失败不影响其它目标。
+- **按目标启停**：每个目标自带 `enabled`；`false` 只停用它，其它目标照发。状态路由顺手给出通道是否可用（`transport`）与账户（`channels`）。
 - **文案**：首行「状态 | task-notify | 会话标题」，正文逐行「字段: 值」；失败 / 取消补一行「原因: ...」。
 - **未绑定 / 账户未连接**：跳过 + 记日志 + 计数，不报错打断监听。
 - **去重**：按轮——同一 `sessionId` + 同一 `turn` + 同一结束原因只推一次（只吞同一轮的事件重放；整批算一次，不是每个目标一次）。**同一会话的每一轮都会各推一条。**
-- **待答问题也提示**：会话调 `ask_user_question` 要你做选择时推一条 ❓ 通知（只旁听不抢答，回答权原样交回 Web / dsh-im），单独用 `notifyQuestions` 开关控制。
+- **待答问题也提示**：会话调 `ask_user_question` 要你做选择时推一条 ❓ 通知（只旁听不抢答，回答权原样交回 Web / 其他回答器），单独用 `notifyQuestions` 开关控制。
 - **中断 / 失败先等一会**：`error` / `interrupted` / `max-tokens` 三种结束原因默认先等 `autoContinueGraceMs`（60 秒）再判定——期间会话被 **dsh-auto-continue** 续跑接上了就**不推**（计入 `suppressed`），没续上才补推。装了自动继续插件的机器上，不会再出现「中断了」紧接着「续上了」的连环噪音。
 - **我在看这个会话就不推**：`skipWhenWatching`（缺省开）+ `afkAfterMs`（缺省 120 秒）。Web 页面正停在这个会话上、且最近 2 分钟有鼠标/键盘操作时，这一轮结束**不推**（计入 `skippedWatching`）；切到别的标签页、或人离开超过 `afkAfterMs` 就照常推。拿不到这个信号（CLI / headless / 没开 Web GUI）时一律照常推——只会多推，不会漏推。
 - **哪些工作区发**：`onlyWorkspaces`（或卡片上勾工作区）为空 = 全部工作区都发；非空则先按工作区拦一道，被拦下的算 `filteredWorkspace`，不算失败。卡片里的勾选列表**读宿主登记的全部工作区**（`~/.dsh/storages/workspace.json`），不是只列跑过的。
 - **正文可裁剪**：`fields` 决定正文带「会话标题 / 工作区 / 原因 / 答复首句 / 会话 / 时间」哪几项，全关也仍有一条首行（谁、什么状态）。
 - **顺带一句结论**：`fields.brief`（缺省开）把本轮最后一条回复的首句摘进正文「内容:」那行——插件在本地读会话事件流，**不调模型、不花 token**。
-- **桌面上也叫一声**（只在打开着 DSH Web 页面时有效）：弹 Windows 系统原生通知（点气泡跳回并定位到那条会话）、响提示音（`none` / `beep` / `chime` / `custom` 音源地址）、标签页标题前加未读标记（`(1)`，看过后自动恢复）。与 IM 投递**彼此独立**：没绑 dsh-im 也照样弹，绑了也不受影响。
+- **桌面上也叫一声**（只在打开着 DSH Web 页面时有效）：弹 Windows 系统原生通知（点气泡跳回并定位到那条会话）、响提示音（`none` / `beep` / `chime` / `custom` 音源地址）、标签页标题前加未读标记（`(1)`，看过后自动恢复）。与飞书投递**彼此独立**：没配飞书也照样弹，配了也不受影响。
 - **设置里可改**：插件自带设置卡片（设置 → 插件 → dsh-task-notify → 行配置），开关、状态过滤、正文包含哪些字段、通知哪些工作区、目标列表、工作区规则都能改，**落盘即生效，不用重启**。
 
 ## 通知长什么样
 
 ```
-✅ 任务完成 | task-notify | 任务完成通知插件对接 dsh-im
+✅ 任务完成 | task-notify | 任务完成通知插件对接飞书
 工作区: ziyongchajian
 
 ❌ 任务失败 | task-notify | prompt-optimizer 我想改一下系统提示词
@@ -45,11 +45,11 @@
 打开 `fields.sessionId` 时，正文那行「会话:」也给同一个标题，只有标题还没生成时才退回裸 session id（方便配 DSH 的 `/session` 命令）。
 
 「内容:」那行是本轮**最后一条回复的首句**（`fields.brief`，缺省开）：插件直接读会话事件流里的 `assistant/message`，剥掉代码块与 markdown、切到第一个句末标点（`。！？；`）、超 80 字截断加 `…`。**纯本地摘取，不调模型、不花一个 token**。
-本轮被打断（`interrupted`）时这行不写——宁可不给，也不拿中途某一步的解说冒充本轮结论。与 dsh-im 同源，所以侧栏 / 微信里显示什么，这里就写什么。
+本轮被打断（`interrupted`）时这行不写——宁可不给，也不拿中途某一步的解说冒充本轮结论。与宿主会话侧栏同源，所以侧栏里显示什么，这里就写什么。
 
 标题取不到时，首行退回工作区名（不拿 session id 凑数，那串 uuid 只会占地方看不懂）。
 
-各渠道收到的文案完全一致（同一 format 下）。
+所有目标收到的文案完全一致（同一 format 下）。
 
 | 结束原因（`turn/end` 的 `reason.kind`） | 首行前缀 | 追加的「原因:」行 | 设置项 |
 | --- | --- | --- | --- |
@@ -74,9 +74,9 @@
   - 先不改文案
 ```
 
-只旁听不抢答：监听的是 cordis waterfall `user-questions/request`，插件打完招呼立刻 `return next()`，把回答权原样交给 Web 界面 / dsh-im 的回答器，绝不自己写答案。
+只旁听不抢答：监听的是 cordis waterfall `user-questions/request`，插件打完招呼立刻 `return next()`，把回答权原样交给 Web 界面 / 其他回答器，绝不自己写答案。
 
-最多列 3 道题、每题前 6 个选项，整块超 300 字截断加 `…`——手机上刷一屏就够，别把微信刷爆。
+最多列 3 道题、每题前 6 个选项，整块超 300 字截断加 `…`——手机上刷一屏就够，别把飞书刷爆。
 
 ## 桌面提醒：系统通知 / 提示音 / 标签页未读
 
@@ -101,8 +101,8 @@ IM 通知要经过微信/飞书，慢、还有 12 小时窗口这类坑；人就
 - **点气泡跳转**：优先 `uiWorkspace.openSession(sessionId)`，老宿主退回 `sessions.open(sessionId)`。跳到的是**那条会话**，不是工作区首页。
 - **提示音需要一次用户手势**：浏览器禁止自动播放音频，页面加载后点一下（比如点「试听」）就解锁了，之后都能自动响。
 - **系统通知权限**：第一次点「允许系统通知…」时浏览器会问；被拒了就在地址栏左侧站点设置里改成允许，再点一次。权限没给时其它两样照旧工作。
-- 桌面提醒**不依赖 dsh-im**：没绑任何收件目标、或 IM 那条路失败了，电脑上照样会有气泡。计数看 status 的 `alerts.since`（产出条数）与 `alerts.polls`（页面来取过几次）。
-- **想马上验证一次**：点卡片上的「试一下桌面提醒」（0.10.5+）—— 客户端本地连发**三条预览**：`✅ 任务完成` → `❌ 任务失败` → `❓ 需要你选择`，每条隔 0.9 秒，附带提示音。纯前端合成，不用等任务结束、也不受「看着就不推」影响；想确认 IM 那条路，用同一个卡片里的「发一条测试」或 status 的 `notified` 计数。
+- 桌面提醒**不依赖飞书**：没配任何收件目标、或飞书那条路失败了，电脑上照样会有气泡。计数看 status 的 `alerts.since`（产出条数）与 `alerts.polls`（页面来取过几次）。
+- **想马上验证一次**：点卡片上的「试一下桌面提醒」（0.10.5+）—— 客户端本地连发**三条预览**：`✅ 任务完成` → `❌ 任务失败` → `❓ 需要你选择`，每条隔 0.9 秒，附带提示音。纯前端合成，不用等任务结束、也不受「看着就不推」影响；想确认飞书那条路，用同一个卡片里的「发一条测试」或 status 的 `notified` 计数。
 
 宿主 → 客户端的通道是一个内存信箱：`POST /api/dsh-task-notify-settings/alerts`（body `{since}`）返回 `{since, alerts, desktop}`，客户端每 3 秒轮一次、按游标取增量。用 POST 而不是 `GET ?since=` 是因为桥的路由按精确路径匹配，查询串会丢。
 
@@ -142,20 +142,20 @@ config:
       interrupted: true     # ⚠️ 任务中断
       forked: true          # 🔀 任务已分叉
 
-    # 投递目标列表：一条通知扇出到全部项。三者都取自 dsh-im：
-    #   channel  = 渠道名（weixin / telegram / slack / email / feishu / ...）
-    #   botId    = dsh-im 里的「账户」，形如 wx_<24 hex>
-    #   targetId = dsh-im 里的收件目标，形如 tgt_<16 hex>
+    # 投递目标列表：一条通知扇出到全部项。字段名沿用旧的三个，语义已归一到飞书：
+    #   channel  = 恒为 feishu（旧值 weixin / telegram / ... 已移除，留着会被跳过并计 channel-retired）
+    #   botId    = 飞书应用 app_id，形如 cli_<16 hex>（describe 的 transport.botId 就是它）
+    #   targetId = 会话 id，形如 oc_<32 hex>（卡片「选收件人」可直接拉列表选）
     #   enabled  = 这一条开不开；false 只是停用，别的目标照发（缺省 true）
     # 任一项缺 botId / targetId 会被丢弃（等于该目标不投递）。
     targets:
-      - channel: weixin
-        botId: "wx_0123456789abcdef01234567"
-        targetId: "tgt_1a2b3c4d5e6f7890"
+      - channel: feishu
+        botId: "cli_0123456789abcdef"
+        targetId: "oc_0123456789abcdef0123456789abcdef"
         enabled: true
-      - channel: telegram
-        botId: "tg_0123456789abcdef01234567"
-        targetId: "tgt_0f1e2d3c4b5a6978"
+      - channel: feishu
+        botId: "cli_0123456789abcdef"
+        targetId: "oc_fedcba9876543210fedcba9876543210"
         enabled: false          # 配好了但先不发
 
     # 只给这些工作区发通知：完整 cwd 或工作区目录名。空数组（缺省）= 全部工作区都发。
@@ -174,18 +174,18 @@ config:
     # 按工作区覆盖目标列表。键可以是完整 cwd，也可以只写工作区目录名。
     workspaces:
       ziyongchajian:
-        - channel: weixin
-          botId: "wx_0123456789abcdef01234567"
-          targetId: "tgt_1a2b3c4d5e6f7890"
+        - channel: feishu
+          botId: "cli_0123456789abcdef"
+          targetId: "oc_0123456789abcdef0123456789abcdef"
       "E:/文档/deepseek-harness/default-workspace":
-        - channel: slack
-          botId: "sl_0123456789abcdef01234567"
-          targetId: "tgt_0f1e2d3c4b5a6978"
+        - channel: feishu
+          botId: "cli_0123456789abcdef"
+          targetId: "oc_fedcba9876543210fedcba9876543210"
 ```
 
-`targets` / `workspaces` 里每一项都能配不同渠道、不同账户，并各自用 `enabled` 单独开关。写多个微信账户就多写几项 `channel: weixin`，`botId` 各不相同——插件不做去重，全发。
+`targets` / `workspaces` 里每一项都能配不同会话，并各自用 `enabled` 单独开关。发到多个群/会话就多写几项 `targetId` 不同的行——插件不做去重，全发。
 
-想「换个渠道发」不用删配置：把旧目标 `enabled: false`，新目标 `enabled: true`，随时改回来。全关（或目标都被停用）= 该工作区视为未绑定，走「跳过 + 计数」那条路。
+想「换个会话发」不用删配置：把旧目标 `enabled: false`，新目标 `enabled: true`，随时改回来。全关（或目标都被停用）= 该工作区视为未绑定，走「跳过 + 计数」那条路。
 
 两个「先拦一道」的开关，顺序是：**工作区**（`onlyWorkspaces` 非空且不含当前工作区 → 直接 `return`，计数 `filteredWorkspace`）→ 状态开关（`statuses`，计数 `filtered`）→ 去重（计数 `deduped`，键 = 会话 + 轮次 + 结束原因）→ 找目标（找不到，计数 `skippedUnbound`）→ 真发（成功计 `notified`，失败计 `failed`）。`onlyWorkspaces` 的空缺省是「全部发」，所以只勾工作区不会把默认目标丢掉。
 
@@ -203,17 +203,17 @@ config:
 - 「中断/失败先等 N 秒再判定」：数字框，单位秒；期间被 dsh-auto-continue 续上就不推，`0` = 立即推；
 - 「通知里包含」：正文带哪些字段（会话标题 / 工作区 / 原因 / 答复首句 / 会话 / 时间），逐项勾；
 - 「通知哪些工作区」：把见过的工作区列出来勾（括号里是结束次数）。一个都不勾 = 全部工作区都发；
-- 投递目标列表（增删改）：启用勾、通道下拉（括号里是该通道的账户数）、`botId`、`targetId`，「选收件人」按钮会列出该账户下 dsh-im 已有的收件目标让你点。
+- 投递目标列表（增删改）：启用勾、通道下拉（括号里是该通道的账户数）、`botId`、`targetId`，「选收件人」按钮会列出本 bot 能发进去的飞书会话让你点。
   - 这一行的 `botId` 是空的时候点它，卡片会直接告诉你缺什么（不会静默无反应）；
   - 刚点「+ 渠道 · …」加出来的那行 `targetId` 是空的，按钮点下去会立刻出现在列表里（v0.7.0 前这种半填的行会被吞掉，表现为「点了没反应」），再点「选收件人」填上就行；
-  - 该账户在 dsh-im 里一条收件目标都没有时，按钮下面会给出「去 集成 → 该机器人 → 投递设置 → 从已聊过的会话选择」的下一步，而不是把下拉藏起来。
+  - 飞书里没有本 bot 能发进去的会话时，按钮下面会给出「先在飞书里和 DSH 机器人发一条消息（或把它拉进目标群）」的下一步，而不是把下拉藏起来。
 - 按工作区换收件目标（每行一条 `名称=channel|botId|targetId`，与「通知哪些工作区」是两件事：这里决定发给谁，那里决定发不发）；
 - 「刷新」重新读配置、「发测试通知」真发一条（不受状态开关影响，用来验证通道与账户是不是通的）；
 - 「我在看这个会话时不推」勾 +「无操作 N 秒算离开」数字框：判定窗口直接在卡片上改；
 - 「桌面上也叫一声」：系统通知勾、气泡常驻勾、标签页未读勾、提示音下拉 +「试听」按钮 +「试一下桌面提醒」按钮 +「允许系统通知…」按钮（`custom` 时多一个音源地址输入框）；
 - 底部计数：已推送 / 未绑定跳过 / 状态过滤 / 工作区过滤 / 被续跑吞掉 / 被看着跳过 / 去重 / 失败。
 
-卡片顶部如果写着「dsh-im 当前没有在线账户」，说明 `ctx.dshIm` 没就绪或还没配任何通道——通知会全部跳过，不会静默丢。
+卡片顶部如果写着「飞书通道不可用」，说明 `lark-cli` 缺失或未授权（`describe` 的 `transport.message` 会说原因）——通知会全部跳过，不会静默丢，也不会假装发成功。
 
 **改完立即生效，不用重启 DSH。** 与 yml 的关系：卡片写的是同一个命名空间 `task-notify` 的配置，两边是同一份数据；真要批量编辑或做版本管理时改 yml，然后重启（或在卡片上点「刷新」让它重新读）。
 
@@ -233,15 +233,15 @@ curl -X POST http://127.0.0.1:19387/api/dsh-task-notify-settings/test -H "conten
 ```
 
 应答一律 `{ok:true,value:...}` / `{ok:false,code,message}`；写操作只接受本插件自己的命名空间（否则 `settings-not-exposed`）。
-### 渠道与账户从哪来
+### 账户与会话从哪来
 
-dsh-im **没有**对外暴露「工作区 → 账户」的查询接口（`bot-workspace-store.mjs` 不在包的 `exports` 里），所以关联关系由本插件配置显式声明。三段信息都在 dsh-im 侧维护：
+只有一套凭据：`lark-cli` 当前 profile 对应的飞书应用（`auth status` 里 `identities.bot.status = ready`）。所以关联关系简单到只剩「发到哪个会话」，由本插件配置显式声明：
 
-- `channel`：`ctx.dshIm.listBots()` 返回的 `[{ botId, channel }]` 里的 `channel`。
-- `botId`（账户）：同上返回的 `botId`，形如 `wx_` + 24 位十六进制。
-- `targetId`（收件目标）：dsh-im 的目标列表里自建的收件目标，形如 `tgt_` + 16 位十六进制。
+- `channel`：恒 `feishu`。
+- `botId`（账户）：应用 `app_id`，形如 `cli_` + 16 位十六进制（`whoami --as bot` 的 `appId`，也就是 `transport.botId`）。
+- `targetId`（收件目标）：会话 id，形如 `oc_` + 32 位十六进制。列表来自两处：bot 所在的群（`im +chat-list --as bot --types=group`）+ 你和这个 bot 的 p2p 会话（用用户身份列 p2p，再按 `p2p_target_id == bot open_id` 过滤——飞书不允许 bot 身份列 p2p）。
 
-装好后先看状态路由里的 `channels`（哪些通道有账户、各有几个）和 `bots`（逐个账户），照着填最省事：
+装好后先看状态路由里的 `transport`（通道是否可用、哪个应用）与 `channels`（账户数），再点卡片上的「选收件人」直接从列表挑，最省事：
 
 ```bash
 curl http://127.0.0.1:19387/_task-notify/status
@@ -255,7 +255,7 @@ curl http://127.0.0.1:19387/_task-notify/status
 
 ## 安装
 
-前提：本机已装 `@xmanrui/dsh-im`（本插件 `inject: ["dshIm"]`，没有它会跳过并在日志里说明）。
+前提：本机能用飞书 —— DSH 已装并登录 `@deepseek-ai/dsh-feishu`（它负责托管 `lark-cli` 与授权），`lark-cli whoami --as bot` 返回 `available:true`。插件不再 `inject` 任何 IM 服务，也不需要额外的 IM 网关插件。
 
 1. 在 DSH profile 的 `package.json` 里加依赖与 bundle：
 
@@ -308,7 +308,7 @@ bundle 自带的 `cordis.patch.yml` 用 `- insert:` 创建 loader 条目，**不
 2. 在 `<profile>` 目录里跑一次 `pnpm install`（本机没装 node，用上文那条 Electron-as-Node 的命令）。
 3. 重启 DSH。宿主条目来自包内的 `cordis.patch.yml`，随 bundles 列表一起消失，不用手工清 `cordis.patch.yml` 覆盖层。
 
-卸载只是不加载，通知历史（`~/.dsh/integrations/dsh-weixin` 等）与工作区登记表都不动；要恢复就按上面的安装步骤再装一次。
+卸载只是不加载，通知历史（`~/.dsh/integrations/...`）与工作区登记表都不动；要恢复就按上面的安装步骤再装一次。
 
 ## 更新
 
@@ -338,7 +338,7 @@ curl http://127.0.0.1:19387/_task-notify/status
 curl http://127.0.0.1:19387/api/dsh-task-notify-settings/describe
 ```
 
-状态路由返回生效配置、dsh-im 在线账户与计数：
+状态路由返回生效配置、飞书通道状态与计数：
 
 ```json
 {
@@ -347,20 +347,20 @@ curl http://127.0.0.1:19387/api/dsh-task-notify-settings/describe
   "desktopNotice": true, "noticeSticky": true, "titleBadge": true, "sound": "beep", "soundUrl": "",
   "statuses": { "completed": true, "error": true, "aborted": true, "blocked": true,
                 "max-tokens": true, "interrupted": true, "forked": true },
-  "targets": [{ "channel": "weixin", "botId": "wx_...", "targetId": "tgt_...", "enabled": true }],
+  "targets": [{ "channel": "feishu", "botId": "cli_...", "targetId": "oc_...", "enabled": true }],
   "workspaces": {},
   "onlyWorkspaces": ["ziyongchajian"],
   "fields": { "title": true, "workspace": true, "reason": true, "sessionId": false, "time": false },
   "observed": [{ "name": "ziyongchajian", "cwd": "E:/文档/deepseek-harness/ziyongchajian", "count": 7, "last": "session-..." }],
-  "bots": [{ "botId": "wx_...", "channel": "weixin" }],
-  "channels": [{ "channel": "weixin", "accounts": 1, "botIds": ["wx_..."] }],
-  "dshImInstalled": true,
+  "transport": { "kind": "feishu", "ok": true, "botId": "cli_...", "message": "Bot identity: ready" },
+  "bots": [{ "botId": "cli_...", "channel": "feishu" }],
+  "channels": [{ "channel": "feishu", "accounts": 1, "botIds": ["cli_..."] }],
   "seen": 12, "notified": 6, "failed": 0, "skippedUnbound": 3, "deduped": 1, "filtered": 0, "filteredWorkspace": 0,
   "suppressed": 1, "skippedWatching": 0, "presence": 0,
   "questions": 2,
   "alerts": { "since": 37 },
   "ledger": { "file": "C:/Users/me/.dsh/task-notify/ledger.jsonl", "lines": 421,
-              "recent": [{ "at": "2026-10-25T09:43:12+08:00", "o": "sent", "sid": "session-9d45", "turn": 16, "kind": "completed", "ch": "feishu", "tgt": "tgt_de2a3d18" }] },
+              "recent": [{ "at": "2026-12-13T21:30:00+08:00", "o": "sent", "sid": "session-9d45", "turn": 16, "kind": "completed", "ch": "feishu", "tgt": "oc_01234567" }] },
   "last": { "sessionId": "...", "turn": 3, "reason": "completed", "at": "..." }
 }
 ```
@@ -376,7 +376,7 @@ curl http://127.0.0.1:19387/api/dsh-task-notify-settings/describe
 | `turn` | 收到一次 `turn/end`（带 `sid` 前 12 位 / `turn` / `kind` / 工作区名） |
 | `sent` | 某个目标被平台收下（`ch` 渠道 + `tgt` 目标前 12 位） |
 | `failed` | 某个目标失败（`err` 是错误码/首行，如 `delivery-failed`、`not-accepted`） |
-| `unbound` | 没有可用目标 / 账户不在线（`err: dsh-im-missing` 或 `n` 条数） |
+| `unbound` | 没有可用目标 / 通道不可用（`err: feishu-unavailable`）、旧通道已移除（`err: channel-retired`），或 `n` 条数 |
 | `deduped` / `filtered` / `workspace` | 被去重 / 被 `statuses` 开关 / 被 `onlyWorkspaces` 拦下 |
 | `watching` | 你在看这个会话，主动不推 |
 | `suppressed` | 异常结束但被 dsh-auto-continue 续上了，主动不推 |
@@ -414,7 +414,7 @@ curl http://127.0.0.1:19387/api/dsh-task-notify-settings/describe
 | 改了 repo 代码但行为没变 | pnpm 装进 profile 的是真实拷贝。重新跑上面的 install，或直接改 `node_modules\dsh-task-notify\lib\index.js`。 |
 | 设置里找不到 dsh-task-notify 的配置行 | 卡片挂在「插件 → 已安装」的**行配置**上，不是独立的设置页（宿主 rc.1 后只保留 `plugins.row.config` 这一个 slot）。若整行没有入口，先确认插件已挂载（状态路由 200）。 |
 | 卡片写着「桥未注册」 | 服务端没跑或版本对不上：`/api/dsh-task-notify-settings/describe` 是 404 就是桥没注册，先查 `/_task-notify/status` 是否 200。 |
-| 点「选收件人」没反应（v0.6.1 修） | 两个原因：① 这一行的 `botId` 是空的（旧版直接 `return`，什么都不做）—— 点上面的「+ 渠道 · …」按钮会自动填上；② botId 填了但 dsh-im 侧一条收件目标都没有（新机器常见），要去 设置 → 集成 → 该机器人 → 投递设置 →「从已聊过的会话选择」先建一条。v0.6.1 起两种情况都会在卡片上说清原因。 |
+| 点「选收件人」没反应（v0.6.1 修） | 两个原因：① 这一行的 `botId` 是空的（旧版直接 `return`，什么都不做）—— 点上面的「+ 渠道 · …」按钮会自动填上；② botId 填了但飞书侧没有本 bot 能发进去的会话（新机器常见），要先去飞书里和 DSH 机器人发一条消息、或把它拉进目标群。两种情况都会在卡片上说清原因。 |
 | 点「+ 渠道 · …」加了收件目标、卡片里却不出现（v0.7.0 修） | 桥和 `/_task-notify/status` 原来拿**归一化后**的配置去 describe，而归一化会把 `targetId` 为空的半填行整项丢弃 —— 写盘成功、回读却是空列表，界面表现就是「点了没反应」。v0.7.0 起 describe 走 `storedRules()`（只补默认值、不丢行），归一化只留给投递路径；`/_task-notify/status` 的 `targets` 现在能看到那行空的 `targetId`。 |
 | 通知里「会话」那行是 uuid、卡片「通知哪些工作区」只列出一个（v0.7.1 修） | 标题原来只问 `ctx.sessionTitle`（本插件没 inject 到那个服务，永远拿不到）——v0.7.1 起改读会话事件流里最后一条 `session/title`，你重命名后的标题也认；工作区勾选列表原来只列跑过任务的，现在读宿主登记表 `~/.dsh/storages/workspace.json`，把全部工作区都列出来（括号里是会话数）。 |
 | 卡片上按钮毫无反应、没有红字 | v0.6.1 之前 `bridgePost` 的 fetch / JSON 解析异常会直接 reject，调用方没接住。旧版本请先看浏览器控制台；新版会把「连不上设置桥」「返回 HTTP 401 而不是 JSON」直接显示在卡片底部。 |
@@ -687,7 +687,7 @@ ctx.waterfall(scopeTarget(agent, agent), "approval/request", req, () => Promise.
 
 ### 真机证据（2026-11-15，真 DSH CLI + 假浮岛，`work/e2e/`）
 
-跑法：测试 home `E:/dsh-notify-test`（`profiles/notifytest`，bundles `dsh-base + dsh-headless`，approval policy `ask`，`dshIm` 用桩），插件以 `file:` 装进该 profile；浮岛侧用 `tools/island-sim.mjs` 真监听 47821、真往 47826 回 `/decision`。沙箱必须在 E: 盘（D: 盘上 `SetNamedSecurityInfoW failed (Win32 5)`，命令跑不起来）。
+跑法：测试 home `E:/dsh-notify-test`（`profiles/notifytest`，bundles `dsh-base + dsh-headless`，approval policy `ask`，IM 通道用桩（假 `lark-cli`）），插件以 `file:` 装进该 profile；浮岛侧用 `tools/island-sim.mjs` 真监听 47821、真往 47826 回 `/decision`。沙箱必须在 E: 盘（D: 盘上 `SetNamedSecurityInfoW failed (Win32 5)`，命令跑不起来）。
 
 | 场景 | 结果 | 关键证据 |
 | --- | --- | --- |
@@ -802,9 +802,10 @@ INFO client attached 46720-1 ws="unknown" probe=null
 ## 文件
 
 ```
-lib/index.js       插件本体（Config / apply / 文案 / 去重 / 多渠道扇出 / 状态路由 / 桥接线）
+lib/index.js       插件本体（Config / apply / 文案 / 去重 / 飞书投递扇出 / 状态路由 / 桥接线）
 lib/bridge.js      设置桥：describe / mutate / targets / test / presence / alerts 回环路由
 lib/floatisle.js   浮岛桥：47821 正向推送（心跳 + 四类事件）、47822 反向接收（/jump /decision）、审批应答位
+lib/feishu.js      飞书通道：lark-cli 子进程封装（status / listChats / sendText，bot 身份）
 lib/client.js      设置卡片（window.__ModuleLoader__.load 形态，挂 plugins.row.config）
 cordis.patch.yml   bundle patch（- insert: 创建 loader 条目 + 配置示例）
 package.json       main=lib/index.js, exports./client=lib/client.js, dsh.bundle.patch / dsh.client
