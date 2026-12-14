@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const mod = await import("../lib/index.js");
-const { apply, rulesOf, resolveConfig, resolveTargets, targetsOf, dedupeKey, reasonPhrase, workspaceName, sessionTitle, formatMessage, statusEnabled, storedRules, workspaceAllowed, answerBrief, firstSentence, FIELD_DEFAULTS, withTimeout, SEND_LIMITS, localIso, storedWorkspaces } = mod;
+const { apply, rulesOf, resolveConfig, dedupeKey, reasonPhrase, workspaceName, sessionTitle, formatMessage, statusEnabled, storedRules, workspaceAllowed, answerBrief, firstSentence, FIELD_DEFAULTS, withTimeout, SEND_LIMITS, localIso, storedWorkspaces } = mod;
 
 // 「全部工作区」来自宿主 storage 登记表：默认指到一个不存在的目录，免得读到本机
 // 真实工作区把断言变成机器相关（最后一个用例再单独喂真文件）。
@@ -97,35 +97,27 @@ async function settle() {
 const BS = String.fromCharCode(92);
 const NL = String.fromCharCode(10);
 
-const FS_BOT = "cli_0123456789abcdef";
-const FS_BOT2 = "cli_fedcba9876543210";
-const FS_TARGET = "oc_0123456789abcdef0123456789abcdef";
-const FS_TARGET2 = "oc_fedcba9876543210fedcba9876543210";
+const FS_APP = "cli_0123456789abcdef";
 
-/**
- * 记录每次 send 的假飞书通道。`bots` 只放一个账户 —— 飞书这边就一套凭据，
- * 传空数组表示「通道不可用」（对应 lark-cli 缺失/未授权），传别的 botId 表示账户对不上。
- */
-function fakeFeishu({ bots, send, chats } = {}) {
+/** 记录每次 send 的假飞书通道：`available:false` 模拟 lark-cli 缺失/未授权，`send` 可注入失败。 */
+function fakeFeishu({ available = true, send, appId = FS_APP } = {}) {
   const calls = [];
-  const accounts = bots ?? [{ botId: FS_BOT, channel: "feishu" }];
   return {
     calls,
     service: {
-      status: async () => (accounts.length === 0
-        ? { kind: "feishu", available: false, botId: "", message: "Bot identity: unavailable" }
-        : { kind: "feishu", available: true, botId: accounts[0].botId, message: "Bot identity: ready" }),
-      listChats: async () => chats ?? [],
-      sendText: async (targetId, text, options) => {
-        calls.push({ targetId, text, options });
-        return send ? send(calls.length) : { sent: true };
+      status: async () => (available
+        ? { kind: "feishu", available: true, appId, message: "Bot identity: ready · self ready" }
+        : { kind: "feishu", available: false, appId: "", message: "Bot identity: unavailable" }),
+      sendText: async (text) => {
+        calls.push({ text });
+        return send ? send(calls.length) : { sent: true, messageId: "om_test_" + calls.length };
       },
     },
   };
 }
 
 function binding(overrides = {}) {
-  return { rules: { targets: [{ channel: "feishu", botId: FS_BOT, targetId: FS_TARGET }], ...overrides } };
+  return { rules: { ...overrides } };
 }
 
 // 1) 配置解析：默认值
@@ -134,8 +126,6 @@ function binding(overrides = {}) {
   assert.equal(rules.enabled, true);
   assert.equal(rules.format, "plain");
   assert.equal(rules.skipSubagents, true);
-  assert.deepEqual(rules.targets, [], "默认没有目标 = 未绑定");
-  assert.deepEqual(rules.workspaces, {});
 }
 
 // 2) resolveConfig 能解 volatile 包装
@@ -148,18 +138,6 @@ function binding(overrides = {}) {
 {
   assert.equal(rulesOf({ rules: { format: "markdown" } }).format, "markdown");
   assert.equal(rulesOf({ rules: { format: "html" } }).format, "plain");
-}
-
-// 4) targetsOf：单个目标当长度为 1 的列表；缺 botId/targetId 的项丢弃；channel 缺省 feishu；enabled 缺省 true
-{
-  assert.deepEqual(targetsOf({ botId: "b", targetId: "t" }), [{ channel: "feishu", botId: "b", targetId: "t", enabled: true }]);
-  assert.deepEqual(targetsOf([{ botId: "b", targetId: "t", channel: "slack" }, { botId: "", targetId: "t" }]), [
-    { channel: "slack", botId: "b", targetId: "t", enabled: true },
-  ]);
-  assert.deepEqual(targetsOf([{ botId: "b", targetId: "t", enabled: false }]), [
-    { channel: "feishu", botId: "b", targetId: "t", enabled: false },
-  ]);
-  assert.deepEqual(targetsOf(undefined), []);
 }
 
 // 5) 文案：completed 不带原因短语
@@ -185,24 +163,6 @@ function binding(overrides = {}) {
   assert.equal(workspaceName(""), "unknown");
 }
 
-// 8) 目标解析：完整 cwd → 目录名 → 默认，逐级回退
-{
-  const rules = rulesOf({
-    rules: {
-      targets: [{ channel: "feishu", botId: "wx_default", targetId: "tgt_default" }],
-      workspaces: { ziyongchajian: [{ channel: "feishu", botId: "tg_zj", targetId: "tgt_zj" }] },
-    },
-  });
-  assert.deepEqual(resolveTargets(rules, "E:/x/ziyongchajian").targets, [{ channel: "feishu", botId: "tg_zj", targetId: "tgt_zj", enabled: true }]);
-  assert.deepEqual(resolveTargets(rules, "E:/x/other").targets, [{ channel: "feishu", botId: "wx_default", targetId: "tgt_default", enabled: true }]);
-  assert.deepEqual(resolveTargets(rules, "E:/x/other").matchedBy, "default");
-  assert.deepEqual(resolveTargets(rulesOf({}), "E:/x/other").matchedBy, null);
-  // 关掉的目标不进投递列表；全关等于未绑定
-  const off = rulesOf({ rules: { targets: [{ channel: "feishu", botId: "wx_default", targetId: "tgt_default", enabled: false }] } });
-  assert.deepEqual(resolveTargets(off, "E:/x/other").targets, []);
-  assert.equal(resolveTargets(off, "E:/x/other").matchedBy, null);
-}
-
 // 9) 去重键：同会话同轮同原因同键；**不同轮必须不同键**；aborted 的不同 cause 不同键
 {
   assert.equal(dedupeKey("s1", { kind: "completed" }, 3), dedupeKey("s1", { kind: "completed" }, 3));
@@ -226,9 +186,7 @@ function binding(overrides = {}) {
   ctx._emit("session/event", session("s1", "E:/x/ziyongchajian"), turnEnd(3, { kind: "completed" }));
   await settle();
   assert.equal(im.calls.length, 1);
-  assert.equal(im.calls[0].targetId, FS_TARGET);
-  assert.equal(im.calls[0].targetId, FS_TARGET);
-  assert.equal(im.calls[0].options.format, "plain");
+  assert.ok(im.calls[0].text.length > 0);
   assert.equal(im.calls[0].text, "✅ 任务完成 | task-notify | ziyongchajian" + NL + "工作区: ziyongchajian", "没有标题就不出「会话:」行");
 }
 
@@ -259,31 +217,9 @@ function binding(overrides = {}) {
   assert.equal(im.calls[2].text, "⚠️ 任务已取消 | task-notify | a" + NL + "工作区: a" + NL + "原因: 用户主动终止");
 }
 
-// 13) 未绑定目标：跳过、不发送
-{
-  const im = fakeFeishu();
-  const ctx = makeCtx({ feishu: im.service });
-  apply(ctx, { rules: {} });
-  ctx._emit("session/event", session("s1", "E:/x/a"), turnEnd(1, { kind: "completed" }));
-  await settle();
-  assert.equal(im.calls.length, 0);
-  assert.ok(ctx._logs.some(([, msg]) => msg.includes("no enabled target bound")));
-}
-
-// 14) 账户对不上：当前应用 app_id 与配置里的 botId 不符 → 该目标跳过
-{
-  const im = fakeFeishu({ bots: [{ botId: FS_BOT2, channel: "feishu" }] });
-  const ctx = makeCtx({ feishu: im.service });
-  apply(ctx, binding());
-  ctx._emit("session/event", session("s1", "E:/x/a"), turnEnd(1, { kind: "completed" }));
-  await settle();
-  assert.equal(im.calls.length, 0);
-  assert.ok(ctx._logs.some(([, msg]) => msg.includes("not connected")));
-}
-
 // 15) 飞书通道不可用（lark-cli 缺失/未授权）：跳过 + 警告
 {
-  const ctx = makeCtx({ feishu: fakeFeishu({ bots: [] }).service });
+  const ctx = makeCtx({ feishu: fakeFeishu({ available: false }).service });
   apply(ctx, binding());
   ctx._emit("session/event", session("s1", "E:/x/a"), turnEnd(1, { kind: "completed" }));
   await settle();
@@ -336,7 +272,7 @@ function binding(overrides = {}) {
 {
   const im = fakeFeishu();
   const ctx = makeCtx({ feishu: im.service });
-  apply(ctx, { rules: { enabled: false, targets: [{ botId: FS_BOT, targetId: FS_TARGET }] } });
+  apply(ctx, { rules: { enabled: false } });
   ctx._emit("session/event", session("s1", "E:/x/a"), turnEnd(1, { kind: "completed" }));
   await settle();
   assert.equal(im.calls.length, 0);
@@ -353,93 +289,11 @@ function binding(overrides = {}) {
   assert.equal(im.calls.length, 0);
 }
 
-// 21) 工作区覆盖优先于默认目标
-{
-  const im = fakeFeishu({ bots: [{ botId: FS_BOT, channel: "feishu" }, { botId: FS_BOT, channel: "feishu" }] });
-  const ctx = makeCtx({ feishu: im.service });
-  apply(ctx, {
-    rules: {
-      targets: [{ channel: "feishu", botId: FS_BOT, targetId: FS_TARGET }],
-      workspaces: { ziyongchajian: [{ channel: "feishu", botId: FS_BOT, targetId: FS_TARGET2 }] },
-    },
-  });
-  ctx._emit("session/event", session("s1", "E:/x/ziyongchajian"), turnEnd(1, { kind: "completed" }));
-  ctx._emit("session/event", session("s2", "E:/x/other"), turnEnd(1, { kind: "completed" }));
-  await settle();
-  assert.equal(im.calls.length, 2);
-  assert.equal(im.calls[0].targetId, FS_TARGET2);
-  assert.equal(im.calls[1].targetId, FS_TARGET);
-}
-
-// 22) 多目标扇出：一条通知发到全部启用目标
-{
-  const im = fakeFeishu({ bots: [{ botId: FS_BOT, channel: "feishu" }] });
-  const ctx = makeCtx({ feishu: im.service });
-  apply(ctx, binding({
-    targets: [
-      { channel: "feishu", botId: FS_BOT, targetId: FS_TARGET },
-      { channel: "feishu", botId: FS_BOT, targetId: FS_TARGET2 },
-    ],
-  }));
-  ctx._emit("session/event", session("s1", "E:/x/a"), turnEnd(1, { kind: "completed" }));
-  await settle();
-  assert.equal(im.calls.length, 2, "两个目标各发一条");
-  assert.deepEqual(im.calls.map((c) => c.targetId).sort(), [FS_TARGET2, FS_TARGET].sort());
-  assert.equal(im.calls[0].text, im.calls[1].text, "两个目标同文案");
-}
-
-// 23) 第二个目标 botId 与当前应用不符：它被跳过，第一个照发
-{
-  const FS_BOT3 = "wx_9999999999999999abcdef01";
-  const OTHER_TARGET = "tgt_1111222233334444";
-  const im = fakeFeishu({ bots: [{ botId: FS_BOT, channel: "feishu" }] });
-  const ctx = makeCtx({ feishu: im.service });
-  apply(ctx, binding({
-    targets: [
-      { channel: "feishu", botId: FS_BOT, targetId: FS_TARGET },
-      { channel: "feishu", botId: FS_BOT3, targetId: OTHER_TARGET },
-    ],
-  }));
-  ctx._emit("session/event", session("s1", "E:/x/a"), turnEnd(1, { kind: "completed" }));
-  await settle();
-  assert.equal(im.calls.length, 1, "botId 对不上的目标被跳过");
-  assert.equal(im.calls[0].targetId, FS_TARGET);
-}
-
-// 24) 扇出中途失败不影响其它目标：失败计数 +1，成功的照发
-{
-  const im = fakeFeishu({
-    bots: [{ botId: FS_BOT, channel: "feishu" }, { botId: FS_BOT, channel: "feishu" }],
-    send: (n) => (n === 1 ? { sent: false, code: "target-rejected" } : { sent: true }),
-  });
-  const ctx = makeCtx({ feishu: im.service });
-  apply(ctx, binding({ targets: [{ channel: "feishu", botId: FS_BOT, targetId: FS_TARGET }, { channel: "feishu", botId: FS_BOT, targetId: FS_TARGET2 }] }));
-  ctx._emit("session/event", session("s1", "E:/x/a"), turnEnd(1, { kind: "completed" }));
-  await settle();
-  const body = await readStatus(ctx);
-  assert.equal(body.failed, 1);
-  assert.equal(body.notified, 1);
-  assert.equal(im.calls.length, 2, "两个都尝试过");
-}
-
-// 25) botId 与当前应用不符的目标计入 skippedUnbound，不算失败
-{
-  const im = fakeFeishu({ bots: [{ botId: FS_BOT, channel: "feishu" }] });
-  const ctx = makeCtx({ feishu: im.service });
-  apply(ctx, binding({ targets: [{ channel: "feishu", botId: FS_BOT, targetId: FS_TARGET }, { channel: "feishu", botId: FS_BOT2, targetId: FS_TARGET2 }] }));
-  ctx._emit("session/event", session("s1", "E:/x/a"), turnEnd(1, { kind: "completed" }));
-  await settle();
-  const body = await readStatus(ctx);
-  assert.equal(body.skippedUnbound, 1);
-  assert.equal(body.failed, 0);
-  assert.equal(body.notified, 1);
-}
-
 // 26) 状态路由：GET 200 带配置 / 通道状态 / 计数，其它方法 405
 {
-  const im = fakeFeishu({ bots: [{ botId: FS_BOT, channel: "feishu" }] });
+  const im = fakeFeishu();
   const ctx = makeCtx({ feishu: im.service });
-  apply(ctx, binding({ targets: [{ channel: "feishu", botId: FS_BOT, targetId: FS_TARGET }, { channel: "feishu", botId: FS_BOT, targetId: FS_TARGET2 }] }));
+  apply(ctx, binding());
   ctx._emit("session/event", session("s1", "E:/x/a"), turnEnd(7, { kind: "blocked" }));
   await settle();
 
@@ -448,50 +302,14 @@ function binding(overrides = {}) {
   assert.equal(ok.active, true);
   assert.equal(ok.transport.ok, true);
   assert.equal(ok.transport.kind, "feishu");
-  assert.equal(ok.transport.botId, FS_BOT);
+  assert.equal(ok.transport.appId, FS_APP);
   assert.equal(ok.seen, 1);
-  assert.equal(ok.notified, 2, "两个目标各计一次");
+  assert.equal(ok.notified, 1);
   assert.equal(ok.last.reason, "blocked");
   assert.equal(ok.last.turn, 7);
-  assert.deepEqual(ok.targets.map((t) => t.channel), ["feishu", "feishu"]);
-  assert.deepEqual(ok.bots, [{ botId: FS_BOT, channel: "feishu" }]);
-  assert.deepEqual(ok.channels, [
-    { channel: "feishu", accounts: 1, botIds: [FS_BOT] },
-  ]);
 
   const bad = await readStatus(ctx, "POST");
   assert.equal(bad.status, 405);
-}
-
-// 27) 按通道 + 账户启停：enabled:false 的那条不投递，其它目标照发
-{
-  const im = fakeFeishu({ bots: [{ botId: FS_BOT, channel: "feishu" }, { botId: FS_BOT, channel: "feishu" }] });
-  const ctx = makeCtx({ feishu: im.service });
-  apply(ctx, binding({
-    targets: [
-      { channel: "feishu", botId: FS_BOT, targetId: FS_TARGET, enabled: false },
-      { channel: "feishu", botId: FS_BOT, targetId: FS_TARGET2, enabled: true },
-    ],
-  }));
-  ctx._emit("session/event", session("s1", "E:/x/a"), turnEnd(1, { kind: "completed" }));
-  await settle();
-
-  assert.equal(im.calls.length, 1, "只发开着的那条");
-  assert.equal(im.calls[0].targetId, FS_TARGET2);
-  const body = await readStatus(ctx, "GET");
-  assert.equal(body.notified, 1);
-  assert.equal(body.failed, 0);
-}
-
-// 28) 单通道单账户时 channels 只汇总一条
-{
-  const im = fakeFeishu({ bots: [{ botId: FS_BOT, channel: "feishu" }] });
-  const ctx = makeCtx({ feishu: im.service });
-  apply(ctx, binding({
-    targets: [{ channel: "feishu", botId: FS_BOT, targetId: FS_TARGET }],
-  }));
-  const body = await readStatus(ctx, "GET");
-  assert.deepEqual(body.channels, [{ channel: "feishu", accounts: 1, botIds: [FS_BOT] }]);
 }
 
 // 29) 首行短摘要（标题前 20 字），正文「会话:」放完整标题
@@ -618,13 +436,13 @@ async function callBridge(ctx, path, { method = "GET", body, rawBody, headers, b
 
 const BRIDGE = "/api/dsh-task-notify-settings";
 
-// 35) 设置接线：configure({auto:false}) + 桥的四个路由都注册了
+// 35) 设置接线：configure({auto:false}) + 桥的三个路由都注册了
 {
   const im = fakeFeishu();
   const ctx = makeCtx({ feishu: im.service });
   apply(ctx, ctx._setConfig(binding()));
   assert.equal(ctx.settings.configured, true, "声明自带卡片，宿主别再生成 schema 表单");
-  for (const path of [BRIDGE + "/describe", BRIDGE + "/mutate", BRIDGE + "/targets", BRIDGE + "/test"]) {
+  for (const path of [BRIDGE + "/describe", BRIDGE + "/mutate", BRIDGE + "/test"]) {
     assert.ok(ctx._routes.has(path), path + " 未注册");
   }
 }
@@ -640,10 +458,8 @@ const BRIDGE = "/api/dsh-task-notify-settings";
   assert.equal(body.value.ns, "task-notify");
   assert.equal(body.value.config.enabled, true);
   assert.equal(body.value.config.statuses.forked, false, "卡片读得到 statuses 开关");
-  assert.deepEqual(body.value.accounts, [{ botId: FS_BOT, channel: "feishu" }]);
-  assert.deepEqual(body.value.channels, [{ channel: "feishu", accounts: 1, botIds: [FS_BOT] }]);
   assert.equal(body.value.transport.ok, true);
-  assert.equal(body.value.transport.botId, FS_BOT);
+  assert.equal(body.value.transport.appId, FS_APP);
   assert.equal(body.value.notified, 0);
 }
 
@@ -691,20 +507,7 @@ const BRIDGE = "/api/dsh-task-notify-settings";
   assert.equal(ctx._mutations.length, 0, "被拒的写操作没落盘");
 }
 
-// 39) targets：拿飞书里本 bot 能发进去的会话，供卡片下拉选 targetId
-{
-  const listed = [{ targetId: FS_TARGET, name: "我自己", kind: "user" }];
-  const ctx = makeCtx({
-    feishu: { status: async () => ({ kind: "feishu", available: true, botId: FS_BOT, message: "Bot identity: ready" }), listChats: async () => listed, sendText: async () => ({ sent: true }) },
-  });
-  apply(ctx, ctx._setConfig(binding()));
-  const { body } = await callBridge(ctx, BRIDGE + "/targets", { method: "POST", body: { botId: FS_BOT } });
-  assert.equal(body.ok, true);
-  assert.deepEqual(body.value.targets, [{ targetId: FS_TARGET, name: "我自己", kind: "user" }]);
-  assert.equal((await callBridge(ctx, BRIDGE + "/targets", { method: "POST", body: {} })).body.code, "bot-id-required");
-}
-
-// 40) test：实发一条测试通知到全部启用目标；没目标就说清楚
+// 40) test：实发一条测试通知给本人；通道不可用要说清楚
 {
   const im = fakeFeishu();
   const ctx = makeCtx({ feishu: im.service });
@@ -713,14 +516,13 @@ const BRIDGE = "/api/dsh-task-notify-settings";
   assert.equal(body.ok, true);
   assert.equal(body.value.sent, true);
   assert.equal(im.calls.length, 1);
-  assert.equal(im.calls[0].targetId, FS_TARGET);
   assert.ok(im.calls[0].text.includes("测试通知"), im.calls[0].text);
 
-  const bare = makeCtx({ feishu: fakeFeishu().service });
-  apply(bare, bare._setConfig({ rules: {} }));
-  const none = await callBridge(bare, BRIDGE + "/test", { method: "POST", body: {} });
+  const down = makeCtx({ feishu: fakeFeishu({ available: false }).service });
+  apply(down, down._setConfig({ rules: {} }));
+  const none = await callBridge(down, BRIDGE + "/test", { method: "POST", body: {} });
   assert.equal(none.body.value.sent, false);
-  assert.equal(none.body.value.code, "no-target");
+  assert.equal(none.body.value.code, "feishu-unavailable");
 }
 /** 调一次状态路由并解析应答。 */
 async function readStatus(ctx, method = "GET") {
@@ -841,9 +643,9 @@ const QUESTIONS = [
   assert.equal((await readStatus(ctx)).questions, 0);
 }
 
-// 46) 没绑目标的问题：跳过不发送；enabled:false 也一样
+// 46) 通道不可用的问题：跳过不发送；enabled:false 也一样
 {
-  const im = fakeFeishu();
+  const im = fakeFeishu({ available: false });
   const ctx = makeCtx({ feishu: im.service });
   apply(ctx, ctx._setConfig({ rules: {} }));
   assert.equal(ask(ctx, { agent: { session: session("s1", "E:/x/a") }, questions: QUESTIONS, turn: 1 })(), "next-returned");
@@ -875,15 +677,9 @@ const QUESTIONS = [
 }
 // 48) storedRules：卡片靠它读回「配置里存着什么」，半填的行不能丢
 {
-  const half = { rules: { targets: [{ channel: "feishu", botId: "wx_1", targetId: "" }] } };
-  assert.equal(storedRules(half).targets.length, 1, "targetId 还空着的行也要读得回来（丢了就是「点 + 账户没反应」）");
-  assert.deepEqual(storedRules(half).targets[0], { channel: "feishu", botId: "wx_1", targetId: "", enabled: true });
-  assert.equal(targetsOf(half.rules.targets).length, 0, "投递路径照旧丢弃半填的行");
   assert.equal(storedRules({}).enabled, true, "缺省开");
   assert.deepEqual(storedRules({}).onlyWorkspaces, []);
   assert.deepEqual(storedRules({}).fields, FIELD_DEFAULTS);
-  const ws = storedRules({ rules: { workspaces: { a: [{ channel: "feishu", botId: "wx_1", targetId: "" }] } } });
-  assert.equal(ws.workspaces.a.length, 1, "工作区覆盖里的半填行也一样");
 }
 
 // 49) onlyWorkspaces：空=全部；命中目录名或完整 cwd 才放行
@@ -1240,8 +1036,9 @@ assert.equal(await withTimeout(Promise.resolve("done"), 50, "send"), "done", "�
   const ok = await callBridge(ctx, BRIDGE + "/describe");
   assert.equal(ok.headers["cache-control"], "no-store", "配置类响应不许被缓存");
   const status = await readStatus(ctx);
-  assert.ok(!Object.prototype.hasOwnProperty.call(status, "accounts"), "status 不再重复吐一份 accounts（文档字段只有 bots）");
-  assert.ok(Array.isArray(status.bots), "bots 仍在");
+  assert.ok(!Object.prototype.hasOwnProperty.call(status, "accounts"), "status 不再吐账户列表");
+  assert.ok(!Object.prototype.hasOwnProperty.call(status, "bots"), "status 也不再有 bots");
+  assert.equal(status.transport.kind, "feishu", "只留一份通道状态");
 }
 
 // 65) L6(iii)：同名不同路径的工作区各记各的，不能并成一个键
@@ -1396,7 +1193,7 @@ assert.equal(await withTimeout(Promise.resolve("done"), 50, "send"), "done", "�
 // 75) 桌面提醒信箱：没有绑定任何收件目标也要产出一条（电脑上先叫一声），客户端按 since 增量取
 {
   const ctx = makeCtx({ feishu: fakeFeishu().service });
-  apply(ctx, binding({ targets: [] }));
+  apply(ctx, binding());
   ctx._emit("session/event", session("s1", "E:/x/a"), turnEnd(1, { kind: "completed" }));
   await settle();
   const first = await callBridge(ctx, BRIDGE + "/alerts", { method: "POST", body: { since: 0 } });
@@ -1426,7 +1223,7 @@ assert.equal(await withTimeout(Promise.resolve("done"), 50, "send"), "done", "�
 // 76) 「试一下桌面提醒」：宿主直接塞一条，不依赖会话结束，也不受「看着就不推」影响
 {
   const ctx = makeCtx({ feishu: fakeFeishu().service });
-  apply(ctx, binding({ targets: [], skipWhenWatching: true }));
+  apply(ctx, binding({ skipWhenWatching: true }));
   const before = await callBridge(ctx, BRIDGE + "/alerts", { method: "POST", body: { since: 0 } });
   assert.equal(before.body.value.alerts.length, 0, "一开始信箱是空的");
 

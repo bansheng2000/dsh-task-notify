@@ -18,11 +18,6 @@ const DESCRIBED = {
     skipWhenWatching: true,
     afkAfterMs: 120000,
     statuses: { completed: true, error: true, aborted: false, blocked: true, "max-tokens": true, interrupted: true, forked: false },
-    targets: [
-      { enabled: true, channel: "feishu", botId: "cli_0123456789abcdef", targetId: "oc_0123456789abcdef0123456789abcdef" },
-      { enabled: false, channel: "feishu", botId: "cli_0123456789abcdef", targetId: "" },
-    ],
-    workspaces: { ziyongchajian: [{ channel: "feishu", botId: "cli_0123456789abcdef", targetId: "oc_0123456789abcdef0123456789abcdef" }] },
     fields: { title: true, workspace: true, reason: true, sessionId: false, time: false },
     onlyWorkspaces: ["alpha"],
   },
@@ -30,9 +25,7 @@ const DESCRIBED = {
     { name: "alpha", cwd: "E:/p/alpha", title: "自制插件", count: 3, last: "session-1" },
     { name: "beta", cwd: "E:/p/beta", count: 1, last: "session-2" },
   ],
-  transport: { kind: "feishu", ok: true, botId: "cli_0123456789abcdef", message: "Bot identity: ready" },
-  accounts: [{ botId: "cli_0123456789abcdef", channel: "feishu" }],
-  channels: [{ channel: "feishu", accounts: 1, botIds: ["cli_0123456789abcdef"] }],
+  transport: { kind: "feishu", ok: true, appId: "cli_0123456789abcdef", message: "Bot identity: ready" },
   notified: 3,
   skippedUnbound: 1,
   filtered: 2,
@@ -92,7 +85,7 @@ function loadExports(seed, windowExtra) {
 
 // 1) 入口形态：ModuleLoader.load + apply/inject 导出，seam 只有 slots
 // 种子顺序 = useState 声明顺序：value, error, note, busy, wsText, picked（真实界面里 wsText 由 useEffect 从 describe 填）。
-const base = loadExports([DESCRIBED, null, null, false, "ziyongchajian=feishu|cli_0123456789abcdef|oc_0123456789abcdef0123456789abcdef", null]);
+const base = loadExports([DESCRIBED, null, null, false, null]);
 assert.deepEqual(base.inject, ["slots"], "卡片只挂 slots，硬依赖会让 fiber 永不激活");
 
 // 2) 挂载点：plugins.row.config + key <包名>#<行 id>
@@ -109,54 +102,9 @@ assert.equal(registered.definition.name, "plugins.row.config");
 assert.equal(registered.definition.key, "dsh-task-notify#task-notify");
 
 // 3) summary 视图给插件列表页一行摘要；其它视图出卡片
-assert.equal(registered.render({ view: "summary", state: DESCRIBED.config }), "1 个收件目标", "停用的那条不算");
+assert.equal(registered.render({ view: "summary", state: DESCRIBED.config }), "飞书 · 发给我本人", "只剩一条投递路径：发给我本人");
 assert.equal(registered.render({ view: "summary", state: { rules: { enabled: false } } }), "未启用");
 assert.equal(typeof registered.render({}).type, "function", "非 summary 渲染 React 组件");
-
-// 4) workspaces 文本 <-> 配置对象 双向转换
-assert.deepEqual(base.parseWorkspaces("  alpha = feishu | cli_1 | oc_2 " + NL + NL + "坏行没有等号"), {
-  alpha: [{ channel: "feishu", botId: "cli_1", targetId: "oc_2" }],
-});
-assert.equal(base.formatWorkspaces(DESCRIBED.config.workspaces), "ziyongchajian=feishu|cli_0123456789abcdef|oc_0123456789abcdef0123456789abcdef");
-assert.equal(base.formatWorkspaces(null), "");
-
-// 4b) M4：显示取第一条启用的；保存按行合并，不抹掉同工作区的第 2..N 条与 enabled:false
-assert.equal(
-  base.formatWorkspaces({ alpha: [
-    { channel: "feishu", botId: "cli_1", targetId: "tgt_1", enabled: false },
-    { channel: "feishu", botId: "cli_2", targetId: "tgt_2", enabled: true },
-  ] }),
-  "alpha=feishu|cli_2|tgt_2",
-  "显示第一条启用的目标（停用的那条仍在配置里）",
-);
-const twoTargets = { alpha: [
-  { channel: "feishu", botId: "cli_1", targetId: "tgt_1", enabled: true },
-  { channel: "feishu", botId: "cli_2", targetId: "tgt_2", enabled: false },
-] };
-assert.deepEqual(
-  base.mergeWorkspaces(twoTargets, base.parseWorkspaces("alpha=feishu|cli_1|tgt_1")),
-  twoTargets,
-  "行没改过：原数组整条保留（第 2 条与 enabled:false 都还在）",
-);
-assert.deepEqual(
-  base.mergeWorkspaces(twoTargets, base.parseWorkspaces("alpha=feishu|cli_9|tgt_9" + NL + "beta=feishu|cli_1|tgt_1")),
-  {
-    alpha: [{ channel: "feishu", botId: "cli_9", targetId: "tgt_9" }],
-    beta: [{ channel: "feishu", botId: "cli_1", targetId: "tgt_1" }],
-  },
-  "改过的行按文本写一条、新行照写、文本里没有的工作区=删掉",
-);
-assert.deepEqual(base.mergeWorkspaces(null, base.parseWorkspaces("alpha=feishu|cli_1|tgt_1")), {
-  alpha: [{ channel: "feishu", botId: "cli_1", targetId: "tgt_1" }],
-}, "没有基线配置时按文本写");
-
-// 4c) M4：wsText 还没填上（describe 没回来）时点保存只报错，不发清空请求
-const unloaded = loadExports([DESCRIBED, null, null, false, null, null]);
-const unloadedTree = unloaded.NotifyCard({});
-const saveBtn = walk(unloadedTree).find((node) => node.type === "button" && node.props?.children === "保存工作区规则");
-assert.ok(saveBtn, "卡片上有「保存工作区规则」按钮");
-saveBtn.props.onClick();
-assert.ok(String(unloaded.__sets[1].args[0]).includes("先点「刷新」"), "没读到配置时点保存要拦下来并提示");
 
 // 4d) M5：桥调用一定带超时信号；超时要给独立错误码而不是「连不上」
 {
@@ -187,52 +135,49 @@ assert.ok(String(unloaded.__sets[1].args[0]).includes("先点「刷新」"), "�
   }
 }
 
-// 5) 卡片渲染：开关、状态、收件目标、计数都从 describe 出来的配置来
+// 5) 卡片渲染：5 个分区、勾选项、下拉、徽标、底栏计数都从 describe 出来的配置来
 const tree = base.NotifyCard({});
 const nodes = walk(tree);
-const boxes = nodes.filter((node) => node.type === "input" && node.props?.type === "checkbox");
-assert.equal(boxes.length, 1 + 7 + 3 + 2 + 2 + 7 + 2, "总开关 + 七个状态 + 跳过子代理 + 待答问题 + 我在看就不推 + 桌面通知/常驻/标签页未读 + 每个收件目标一个启用勾 + 六个正文字段 + 两个见过的工作区");
-assert.equal(boxes[0].props.checked, true, "总开关跟着 enabled");
+const sections = nodes.filter((node) => node.type === "section");
+const panels = nodes.filter((node) => node.type === "details");
+assert.equal(sections.length, 2, "常驻分区两个（概览与状态 / 送达）");
+assert.equal(panels.length, 3, "可折叠分区三个（发送时机 / 桌面提醒 / 通知内容）");
+assert.equal(panels.filter((node) => node.props?.open === true).length, 1, "只有发送时机默认展开");
 assert.deepEqual(
-  boxes.slice(1, 8).map((node) => node.props.checked),
-  [true, true, false, true, true, true, false],
-  "aborted / forked 在配置里关了，卡上就得是未勾选",
+  panels.map((node) => node.props.children?.[0]?.props?.children?.[0]?.props?.children),
+  ["发送时机", "桌面提醒", "通知内容"],
+  "折叠区标题依次是这三个",
 );
+const boxes = nodes.filter((node) => node.type === "input" && node.props?.type === "checkbox");
+assert.equal(boxes.length, 1 + 7 + 3 + 3 + 6 + 2, "总开关 + 七个状态 + 三条规则 + 三个桌面开关 + 六个正文字段 + 两个见过的工作区");
+assert.equal(boxes[0].props.checked, true, "总开关跟着 enabled");
+assert.deepEqual(boxes.slice(1, 8).map((n) => n.props.checked), [true, true, false, true, true, true, false], "aborted / forked 在配置里关了");
+assert.deepEqual(boxes.slice(8, 11).map((n) => n.props.checked), [true, true, true], "三条规则都开着");
+assert.deepEqual(boxes.slice(11, 14).map((n) => n.props.checked), [true, true, true], "三个桌面开关都开着");
+assert.deepEqual(boxes.slice(14, 20).map((n) => n.props.checked), [true, true, true, true, false, false], "字段缺省：会话 id 与时间不勾");
+assert.deepEqual(boxes.slice(20, 22).map((n) => n.props.checked), [true, false], "工作区勾选跟着 onlyWorkspaces（只勾了 alpha）");
 const picks = nodes.filter((node) => node.type === "select");
-assert.equal(picks.length, 4, "format 下拉 + 提示音下拉 + 两个目标的 channel 下拉");
+assert.equal(picks.length, 2, "只剩 format 下拉与提示音下拉（不再有通道/收件人下拉）");
 assert.deepEqual(picks[0].props.children.map((o) => o.props.value), ["plain", "markdown"], "第一个下拉是消息格式");
 assert.equal(picks[0].props.value, "plain");
 assert.deepEqual(picks[1].props.children.map((o) => o.props.value), ["none", "beep", "chime", "custom"], "第二个下拉是提示音");
 assert.equal(picks[1].props.value, "beep", "没配过就是缺省的 beep");
-assert.deepEqual(picks.slice(2).map((node) => node.props.value), ["feishu", "feishu"], "两个目标的通道都是 feishu");
-assert.deepEqual(picks[2].props.children.map((o) => o.props.value), ["feishu"]);
-assert.equal(picks[2].props.children[0].props.children, "feishu（1）", "下拉上带该通道的账户数");
-const spans = nodes.filter((node) => node.type === "span").map((node) => node.props.children);
-assert.ok(spans.includes("启用通知"));
-assert.ok(spans.includes("跳过子代理"));
-assert.ok(spans.includes("会话要你选择时也提示"));
-assert.ok(spans.includes("我在看这个会话时不推"));
-assert.ok(spans.includes("秒算离开"), "afkAfterMs 有秒数输入框");
-assert.ok(spans.includes("系统通知（点一下跳到那条会话）"), "卡片上有系统通知开关");
-assert.ok(spans.includes("标签页未读标记"), "卡片上有标签页未读开关");
-assert.ok(
-  nodes.some((node) => node.type === "button" && node.props?.children === "试听"),
-  "提示音可以试听",
-);
+const badgeTexts = nodes.filter((node) => node.type === "span").map((node) => node.props.children);
+assert.ok(badgeTexts.includes("5/7 状态 · 5 项规则"), "发送时机徽标：5/7 状态 + 5 项规则");
+assert.ok(badgeTexts.includes("4 项已开"), "桌面提醒徽标：4 项已开");
+assert.ok(badgeTexts.includes("4/6 字段"), "通知内容徽标：4/6 字段");
 const flat = JSON.stringify(tree);
-assert.ok(flat.includes("oc_0123456789abcdef0123456789abcdef"), "已填的 targetId 显示在输入框里");
-assert.ok(flat.includes("ziyongchajian=feishu"), "工作区规则回填到 textarea");
-assert.ok(flat.includes("已推送 3 · 未绑定跳过 1 · 状态过滤 2 · 去重 4 · 失败 0"));
+assert.ok(flat.includes("已推送 3"), "底栏计数常驻");
 assert.ok(flat.includes("alpha · 自制插件（3 次）"), "工作区勾选项带标题与次数");
+assert.ok(flat.includes("发给飞书本人"), "送达分区写明投递路径");
+assert.ok(flat.includes("只发给你本人"), "送达分区写清只发本人、不填 id、不发群");
+assert.ok(!/oc_[0-9a-f]/.test(flat), "卡片里不再出现收件目标 ID");
+assert.ok(!flat.includes("按工作区换目标"), "按工作区换目标的入口已删");
 
 // 6) 飞书通道不可用时给提示，而不是空白卡片
 const offline = loadExports([
-  Object.assign({}, DESCRIBED, {
-    accounts: [],
-    channels: [],
-    transport: { kind: "feishu", ok: false, botId: null, message: "lark-cli 未授权" },
-  }),
-  null, null, false, null, null,
+  Object.assign({}, DESCRIBED, { transport: { kind: "feishu", ok: false, appId: null, message: "lark-cli 未授权" } }),
+  null, null, false, null,
 ]);
 const warn = JSON.stringify(offline.NotifyCard({}));
 assert.ok(warn.includes("飞书通道不可用"), warn.slice(0, 200));
@@ -241,40 +186,15 @@ assert.ok(warn.includes("飞书通道不可用"), warn.slice(0, 200));
 const missing = loadExports([
   null,
   "桥未注册 —— 插件服务端没跑起来？",
-  null, false, null, null,
+  null, false, null,
 ]);
 assert.ok(JSON.stringify(missing.NotifyCard({})).includes("桥未注册"));
-
-// 8) 「选收件人」点了必须有反应：botId 为空要给提示，飞书那边空列表要给出下一步
-const blank = loadExports([
-  Object.assign({}, DESCRIBED, {
-    config: Object.assign({}, DESCRIBED.config, {
-      targets: [{ enabled: true, channel: "feishu", botId: "", targetId: "" }],
-    }),
-  }),
-  null, null, false, null, null,
-]);
-const pickBtn = walk(blank.NotifyCard({})).find((node) => node.type === "button" && node.props?.children === "选收件人");
-assert.ok(pickBtn, "卡片上得有「选收件人」按钮");
-pickBtn.props.onClick();
-assert.equal(blank.__sets[1].args.length, 1, "botId 为空必须 setError，不能静默 return");
-assert.match(String(blank.__sets[1].args[0]), /botId/, "提示要说清楚缺什么");
-
-const empty = loadExports([DESCRIBED, null, null, false, null, { index: 0, options: [] }]);
-const emptyTree = JSON.stringify(empty.NotifyCard({}));
-assert.ok(emptyTree.includes("飞书里没有本 bot 能发进去的会话"), "空列表时要给出下一步，而不是什么都不渲染");
-
-const filled = loadExports([DESCRIBED, null, null, false, null, { index: 0, options: [{ targetId: "tgt_9", name: "老王" }] }]);
-const filledSelects = walk(filled.NotifyCard({})).filter((node) => node.type === "select");
-assert.equal(filledSelects.length, 5, "有可选项时多出一个下拉（format + 提示音 + 两个 channel + 收件人）");
-const pickSelect = filledSelects.find((node) => JSON.stringify(node.props.children).includes("tgt_9"));
-assert.ok(pickSelect, "下拉里列着飞书返回的那个 targetId");
 
 // 9) 桥请求失败必须变成卡片上的一句人话，而不是被吞掉的 rejected promise
 const realFetch = globalThis.fetch;
 try {
   globalThis.fetch = () => Promise.reject(new Error("connect ECONNREFUSED 127.0.0.1:19387"));
-  const down = await base.bridgeCall("/targets", "POST", { botId: "cli_1" });
+  const down = await base.bridgeCall("/test", "POST", { ns: "task-notify" });
   assert.equal(down.ok, false, "fetch 抛异常也要返回 ok:false");
   assert.equal(down.code, "bridge-unreachable");
 
@@ -282,7 +202,7 @@ try {
   assert.equal((await base.bridgeCall("/describe", "GET")).code, "bridge-missing");
 
   globalThis.fetch = () => Promise.resolve({ status: 401, text: async () => "<html>login</html>" });
-  const html = await base.bridgeCall("/targets", "POST", { botId: "cli_1" });
+  const html = await base.bridgeCall("/test", "POST", { ns: "task-notify" });
   assert.equal(html.code, "bridge-unreadable", "宿主鉴权页/HTML 也要读得出原因");
   assert.match(html.message, /401/);
 } finally {
@@ -312,16 +232,6 @@ try {
   wsBoxes[0].props.onChange({ target: { checked: false } });
   assert.deepEqual(posted.ops[0].value, [], "取消勾选就把它摘掉");
 
-  // 11) 「+ 账户」按钮：点一下必须真的发 mutate，且带上 targetId 为空的新行
-  const addBtn = nodes.find((node) => node.type === "button" && String(node.props?.children).startsWith("+ "));
-  assert.ok(addBtn, "在线账户旁边要有「+ 渠道 · …」按钮");
-  posted = null;
-  addBtn.props.onClick();
-  assert.ok(posted, "点「+ 账户」必须发一次 mutate");
-  const rows = posted.ops[0].value;
-  assert.equal(rows.length, DESCRIBED.config.targets.length + 1, "新行追加在列表末尾");
-  assert.deepEqual(rows[rows.length - 1], { enabled: true, channel: "feishu", botId: "cli_0123456789abcdef", targetId: "" }, "新行允许 targetId 为空，服务端不能把它回填成 []");
-  // patch 开头会 setError(null) 清错误；留下字符串就是真报错了。
   assert.equal(base.__sets[1].args[0] ?? null, null, "点击不能报错（静默无反应就是死在这条路径上）");
 } finally {
   globalThis.fetch = realFetchMutate;
@@ -621,18 +531,6 @@ try {
   }
 }
 
-// 4e) L6(i)：收件目标行的 key 按内容生成，删中间一行不会让 React 复用错行
-{
-  // 假 react 的 useState 每次渲染都会取走一个种子，所以这里必须用新加载的实例渲染，不能复用前面渲染过多次的 base。
-  const fresh = loadExports([DESCRIBED, null, null, false, "ziyongchajian=feishu|cli_0123456789abcdef|oc_0123456789abcdef0123456789abcdef", null]);
-  const rows = walk(fresh.NotifyCard({})).filter((node) => node.props?.className === "tn-item" || node.props?.className === "tn-item tn-off");
-  assert.equal(rows.length, 2, "两个目标两行");
-  const keys = rows.map((node) => node.props.key);
-  assert.equal(new Set(keys).size, 2, "两行 key 必须不同（用下标做 key 时这里是 0 和 1，仍然不同，见下一条断言）");
-  assert.ok(keys.every((key) => typeof key === "string" && key.startsWith("tgt-")), "key 得是内容键，不是下标：实际 " + JSON.stringify(keys));
-  assert.ok(keys[0].includes("feishu") && keys[0].includes("oc_0123456789abcdef0123456789abcdef"), "第一行的 key 带上渠道与 targetId");
-  assert.ok(keys[1].includes("feishu") && keys[1].includes("cli_0123456789abcdef"), "第二行的 key 跟着内容走");
-}
 // 4f) 权限一键条：DSH 换端口 = 换 origin = 通知授权掉了，页面上得有一条能点一下重给
 {
   const savedDoc = globalThis.document;
