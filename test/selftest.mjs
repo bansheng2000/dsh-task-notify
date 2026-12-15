@@ -1116,7 +1116,7 @@ assert.equal(await withTimeout(Promise.resolve("done"), 50, "send"), "done", "�
 {
   const im = fakeFeishu();
   const ctx = makeCtx({ feishu: im.service });
-  apply(ctx, binding({ afkAfterMs: 60000 }));
+  apply(ctx, binding());
   await callBridge(ctx, BRIDGE + "/presence", { method: "POST", body: { sessionId: "s1", visible: true, lastInputAt: Date.now() - 10 * 60 * 1000 } });
   ctx._emit("session/event", session("s1", "E:/x/a"), turnEnd(1, { kind: "completed" }));
   await settle();
@@ -1298,6 +1298,19 @@ assert.equal(await withTimeout(Promise.resolve("done"), 50, "send"), "done", "�
     },
   });
   assert.equal(sessionTitle(titleCtx, session("s1", "E:/x/a")), "服务标题", "sessionTitle 服务经 ctx.get 反射读可达");
+}
+
+// 78) 「算离开」默认 1 分钟（W235）：缺省 afkAfterMs = 60000，61 秒无输入不再算在看着。
+{
+  assert.equal(rulesOf(resolveConfig({})).afkAfterMs, 60000, "缺省 afkAfterMs = 60000（1 分钟）");
+  const ctx = makeCtx({ feishu: fakeFeishu().service });
+  apply(ctx, binding());
+  const fresh = await callBridge(ctx, BRIDGE + "/presence", { method: "POST", body: { sessionId: "s-afk", visible: true, lastInputAt: Date.now() - 59000 } });
+  assert.equal(fresh.body.ok, true, "presence 上报成功");
+  assert.equal(fresh.body.value.watching, true, "59 秒无输入仍在 60 秒窗口内算在看");
+  const stale = await callBridge(ctx, BRIDGE + "/presence", { method: "POST", body: { sessionId: "s-afk", visible: true, lastInputAt: Date.now() - 61000 } });
+  assert.equal(stale.body.ok, true, "presence 上报成功（过期样本）");
+  assert.equal(stale.body.value.watching, false, "61 秒无输入不再算在看着");
 }
 
 console.log("dsh-task-notify selftest: ok");

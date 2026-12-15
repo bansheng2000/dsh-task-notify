@@ -16,7 +16,7 @@ const DESCRIBED = {
     skipSubagents: true,
     notifyQuestions: true,
     skipWhenWatching: true,
-    afkAfterMs: 120000,
+    afkAfterMs: 60000,
     statuses: { completed: true, error: true, aborted: false, blocked: true, "max-tokens": true, interrupted: true, forked: false },
     fields: { title: true, workspace: true, reason: true, sessionId: false, time: false },
     onlyWorkspaces: ["alpha"],

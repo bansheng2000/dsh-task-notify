@@ -8,7 +8,7 @@ DSH（DeepSeek Harness）任务通知插件：会话跑完 / 失败 / 取消 / �
 - **要你选择也提示**：会话调 `ask_user_question` 抛待答问题时推一条（`❓ 需要你选择`），只旁听不抢答。
 - **只推关心的结束原因与工作区**：`statuses` 逐项勾选；`onlyWorkspaces` 勾工作区（留空 = 全部工作区）。
 - **异常结束先等一会**：`error` / `interrupted` / `max-tokens` 先等 `autoContinueGraceMs`（默认 60 秒），期间被 `dsh-auto-continue` 续上就不推。
-- **我正在看就不推**：`skipWhenWatching`（默认开）+ `afkAfterMs`（默认 120 秒）——页面停在该会话且近期有键鼠操作时不推；拿不到页面信号时照常推。
+- **我正在看就不推**：`skipWhenWatching`（默认开）+ `afkAfterMs`（默认 60 秒）——页面停在该会话且近期有键鼠操作时不推；拿不到页面信号时照常推。
 - **桌面提醒**（只在页面开着时有效）：Windows 系统气泡、提示音（`none`/`beep`/`chime`/`custom`）、标签页未读标记 `(n)`，点气泡跳回对应会话。
 - **正文可裁剪**：`fields` 决定带不带会话标题 / 工作区 / 原因 / 助手首句 / 会话 / 时间；`format` 选 `plain` 或 `markdown`。
 - **按轮去重**：同一会话 + 同一轮次 + 同一结束原因只推一次，每轮各推一条。
@@ -49,7 +49,7 @@ DSH 自带的 pnpm 需要 `$env:ELECTRON_RUN_AS_NODE = "1"` 再调内置的 `pnp
 | `format` | `plain` | `plain` / `markdown` |
 | `onlyWorkspaces` | `[]` | 只推这些工作区，空 = 全部 |
 | `autoContinueGraceMs` | `60000` | 异常结束判定前等待，0 = 立即推 |
-| `skipWhenWatching` / `afkAfterMs` | `true` / `120000` | 在看就不推的判定窗口 |
+| `skipWhenWatching` / `afkAfterMs` | `true` / `60000` | 在看就不推的判定窗口 |
 | `fields.title/workspace/reason/brief/sessionId/time` | 前四项含 `brief` 开，后两项关 | 正文带哪些字段 |
 | `desktopNotice` / `nativeToast` / `noticeSticky` / `titleBadge` | 全 `true` | 桌面气泡、宿主原生 Toast、气泡常驻、标签页未读 |
 | `sound` / `soundUrl` | `beep` / `""` | 提示音及自定义音源地址 |
