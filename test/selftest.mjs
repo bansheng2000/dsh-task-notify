@@ -1265,4 +1265,39 @@ assert.equal(await withTimeout(Promise.resolve("done"), 50, "send"), "done", "�
   assert.ok(status.body.alerts.polls >= 3, "轮询次数记在 status 里（区分「没产出」和「页面没在轮询」）");
 }
 
+// 77) 真实 Cordis ctx 是 Proxy：读任何没在 inject 里声明的属性都会抛
+//     `cannot get property "<name>" without inject`（W233 的线上报错）。
+//     apply() 取飞书通道覆盖时不能碰 Proxy 的 get trap，要走 ctx.get 反射读；
+//     反射读不到就降级成 createFeishu 自建 lark-cli 通道，不崩。
+{
+  const plain = makeCtx({});
+  delete plain.feishuTransport;
+  const reads = [];
+  const strict = new Proxy(plain, {
+    get(target, prop, receiver) {
+      if (prop === "get") return (name) => { reads.push(name); return undefined; };
+      // fiber 是真实 Cordis Context 的自有属性（插件拿它交给 settings.configure）。
+      if (typeof prop === "string" && prop !== "fiber" && !(prop in target)) {
+        throw new Error(`cannot get property "${prop}" without inject`);
+      }
+      return Reflect.get(target, prop, receiver);
+    },
+  });
+  apply(strict, binding());
+  assert.ok(reads.includes("feishuTransport"), "走 ctx.get 反射读 feishuTransport，不碰未 inject 的属性");
+  assert.ok(plain._routes.has("/_task-notify/status"), "严格 ctx 下插件照常注册路由（不因取通道覆盖而崩）");
+
+  // 同一类未声明属性：ctx.sessionTitle 在真 Cordis 上也读不了，走 ctx.get 反射读仍能取到服务标题。
+  const titleCtx = new Proxy({}, {
+    get(_target, prop) {
+      if (prop === "get") {
+        return (name) => (name === "sessionTitle" ? { get: () => ({ title: "服务标题" }) } : undefined);
+      }
+      if (prop === "sessionTitle") throw new Error('cannot get property "sessionTitle" without inject');
+      return undefined;
+    },
+  });
+  assert.equal(sessionTitle(titleCtx, session("s1", "E:/x/a")), "服务标题", "sessionTitle 服务经 ctx.get 反射读可达");
+}
+
 console.log("dsh-task-notify selftest: ok");
