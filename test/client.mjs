@@ -26,6 +26,22 @@ const DESCRIBED = {
     { name: "beta", cwd: "E:/p/beta", count: 1, last: "session-2" },
   ],
   transport: { kind: "feishu", ok: true, appId: "cli_0123456789abcdef", message: "Bot identity: ready" },
+  delivery: {
+    appProfile: "",
+    userOpenId: "",
+    userOpenIds: [],
+    selectedOpenId: "ou_9f98ab396a439451c80d7f9bf7ba8e4c",
+    profiles: [
+      { name: "cli_0123456789abcdef", appId: "cli_0123456789abcdef", brand: "feishu", active: true, effective: true, user: "飞书用户4140HX", tokenStatus: "expired" },
+    ],
+    accounts: [
+      { appProfile: "cli_0123456789abcdef", appLabel: "飞书用户4140HX", appId: "cli_0123456789abcdef", userName: "飞书用户4140HX", userOpenId: "ou_9f98ab396a439451c80d7f9bf7ba8e4c", tokenStatus: "expired" },
+      { appProfile: "cli_second_app", appLabel: "另一个应用", appId: "cli_second_app", userName: "飞书用户9999", userOpenId: "ou_abcdef01234567899999", tokenStatus: "ready" },
+    ],
+    accountErrors: [],
+    unmatched: [],
+    recipients: [],
+  },
   notified: 3,
   skippedUnbound: 1,
   filtered: 2,
@@ -102,7 +118,11 @@ assert.equal(registered.definition.name, "plugins.row.config");
 assert.equal(registered.definition.key, "dsh-task-notify#task-notify");
 
 // 3) summary 视图给插件列表页一行摘要；其它视图出卡片
-assert.equal(registered.render({ view: "summary", state: DESCRIBED.config }), "飞书 · 发给我本人", "只剩一条投递路径：发给我本人");
+assert.equal(registered.render({ view: "summary", state: DESCRIBED.config }), "飞书 · 未勾选收件人（不发送）", "全不勾摘要写明不发送");
+assert.equal(registered.render({ view: "summary", state: { enabled: true, deliveryRecipients: [
+  { appProfile: "cli_app", userOpenId: "ou_1234567890abcdef" },
+  { appProfile: "cli_other", userOpenId: "ou_999988887777" },
+] } }), "飞书 · cli_app/…cdef、cli_other/…7777", "跨应用勾选摘要按应用与尾号列出");
 assert.equal(registered.render({ view: "summary", state: { rules: { enabled: false } } }), "未启用");
 assert.equal(typeof registered.render({}).type, "function", "非 summary 渲染 React 组件");
 
@@ -149,19 +169,22 @@ assert.deepEqual(
   "折叠区标题依次是这三个",
 );
 const boxes = nodes.filter((node) => node.type === "input" && node.props?.type === "checkbox");
-assert.equal(boxes.length, 1 + 7 + 3 + 3 + 6 + 2, "总开关 + 七个状态 + 三条规则 + 三个桌面开关 + 六个正文字段 + 两个见过的工作区");
+assert.equal(boxes.length, 1 + 7 + 3 + 3 + 6 + 2 + 2, "总开关 + 七个状态 + 三条规则 + 三个桌面开关 + 六个正文字段 + 两个工作区 + 两个已登录收件账号");
 assert.equal(boxes[0].props.checked, true, "总开关跟着 enabled");
 assert.deepEqual(boxes.slice(1, 8).map((n) => n.props.checked), [true, true, false, true, true, true, false], "aborted / forked 在配置里关了");
 assert.deepEqual(boxes.slice(8, 11).map((n) => n.props.checked), [true, true, true], "三条规则都开着");
 assert.deepEqual(boxes.slice(11, 14).map((n) => n.props.checked), [true, true, true], "三个桌面开关都开着");
 assert.deepEqual(boxes.slice(14, 20).map((n) => n.props.checked), [true, true, true, true, false, false], "字段缺省：会话 id 与时间不勾");
 assert.deepEqual(boxes.slice(20, 22).map((n) => n.props.checked), [true, false], "工作区勾选跟着 onlyWorkspaces（只勾了 alpha）");
+assert.deepEqual(boxes.slice(22, 24).map((n) => n.props.checked), [false, false], "收件账号多选：全不勾 = 不发送");
 const picks = nodes.filter((node) => node.type === "select");
-assert.equal(picks.length, 2, "只剩 format 下拉与提示音下拉（不再有通道/收件人下拉）");
+assert.equal(picks.length, 2, "只留 format / 提示音两个下拉；发送应用下拉已删");
 assert.deepEqual(picks[0].props.children.map((o) => o.props.value), ["plain", "markdown"], "第一个下拉是消息格式");
 assert.equal(picks[0].props.value, "plain");
 assert.deepEqual(picks[1].props.children.map((o) => o.props.value), ["none", "beep", "chime", "custom"], "第二个下拉是提示音");
 assert.equal(picks[1].props.value, "beep", "没配过就是缺省的 beep");
+assert.ok(JSON.stringify(tree).includes("…8e4c") && JSON.stringify(tree).includes("用户授权已过期"), "账号显示 openId 尾号与 token 状态");
+assert.ok(JSON.stringify(tree).includes("…9999") && JSON.stringify(tree).includes("（已授权）"), "第二个已登录账号也列出并带授权态");
 const badgeTexts = nodes.filter((node) => node.type === "span").map((node) => node.props.children);
 assert.ok(badgeTexts.includes("5/7 状态 · 5 项规则"), "发送时机徽标：5/7 状态 + 5 项规则");
 assert.ok(badgeTexts.includes("4 项已开"), "桌面提醒徽标：4 项已开");
@@ -169,8 +192,13 @@ assert.ok(badgeTexts.includes("4/6 字段"), "通知内容徽标：4/6 字段");
 const flat = JSON.stringify(tree);
 assert.ok(flat.includes("已推送 3"), "底栏计数常驻");
 assert.ok(flat.includes("alpha · 自制插件（3 次）"), "工作区勾选项带标题与次数");
-assert.ok(flat.includes("发给飞书本人"), "送达分区写明投递路径");
-assert.ok(flat.includes("只发给你本人"), "送达分区写清只发本人、不填 id、不发群");
+assert.ok(flat.includes("发给谁"), "送达分区含收件选择");
+assert.ok(!flat.includes("发送应用（本机 lark-cli profile）"), "发送应用选择已删除");
+assert.ok(flat.includes("收件账号（所有应用下已登录，可跨应用多选）"), "跨应用收件账号多选");
+assert.ok(flat.includes("全不勾 = 不发送（不会回退到当前登录本人）"), "空勾选明确不发送");
+assert.ok(flat.includes("cli_second_app") && flat.includes("cli_0123456789abcdef"), "每个账号都带所属应用名");
+assert.ok(!flat.includes("发给飞书本人"), "静态徽标已移除，改由摘要文字说明收件人");
+assert.ok(flat.includes("只列本机各应用已登录的账号"), "写明只列本机各应用已登录账号");
 assert.ok(!/oc_[0-9a-f]/.test(flat), "卡片里不再出现收件目标 ID");
 assert.ok(!flat.includes("按工作区换目标"), "按工作区换目标的入口已删");
 
@@ -231,6 +259,13 @@ try {
   posted = null;
   wsBoxes[0].props.onChange({ target: { checked: false } });
   assert.deepEqual(posted.ops[0].value, [], "取消勾选就把它摘掉");
+
+  posted = null;
+  boxes[22].props.onChange({ target: { checked: true } });
+  assert.deepEqual(posted.ops[0], { op: "set", path: ["rules", "deliveryRecipients"], value: [
+    { appProfile: "cli_0123456789abcdef", userOpenId: "ou_9f98ab396a439451c80d7f9bf7ba8e4c" },
+  ] }, "勾选账号带所属应用写 deliveryRecipients");
+  assert.deepEqual(posted.ops.slice(1).map((op) => op.path[1]), ["deliveryUserOpenIds", "deliveryUserOpenId", "deliveryApp"], "同步清空旧字段");
 
   assert.equal(base.__sets[1].args[0] ?? null, null, "点击不能报错（静默无反应就是死在这条路径上）");
 } finally {

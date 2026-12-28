@@ -100,7 +100,7 @@ const NL = String.fromCharCode(10);
 const FS_APP = "cli_0123456789abcdef";
 
 /** 记录每次 send 的假飞书通道：`available:false` 模拟 lark-cli 缺失/未授权，`send` 可注入失败。 */
-function fakeFeishu({ available = true, send, appId = FS_APP } = {}) {
+function fakeFeishu({ available = true, send, appId = FS_APP, profiles, accounts, allAccounts } = {}) {
   const calls = [];
   return {
     calls,
@@ -108,8 +108,12 @@ function fakeFeishu({ available = true, send, appId = FS_APP } = {}) {
       status: async () => (available
         ? { kind: "feishu", available: true, appId, message: "Bot identity: ready · self ready" }
         : { kind: "feishu", available: false, appId: "", message: "Bot identity: unavailable" }),
-      sendText: async (text) => {
-        calls.push({ text });
+      reset: () => {},
+      profiles: async () => profiles ?? [],
+      accounts: async (appProfile = "") => accounts?.[appProfile] ?? [],
+      allAccounts: async () => allAccounts ?? { accounts: Object.values(accounts ?? {}).flat(), errors: [] },
+      sendText: async (text, options = {}) => {
+        calls.push({ text, options });
         return send ? send(calls.length) : { sent: true, messageId: "om_test_" + calls.length };
       },
     },
@@ -117,7 +121,7 @@ function fakeFeishu({ available = true, send, appId = FS_APP } = {}) {
 }
 
 function binding(overrides = {}) {
-  return { rules: { ...overrides } };
+  return { rules: { deliveryRecipients: [{ appProfile: FS_APP, userOpenId: "ou_default_1111" }], ...overrides } };
 }
 
 // 1) 配置解析：默认值
@@ -445,13 +449,14 @@ const BRIDGE = "/api/dsh-task-notify-settings";
   for (const path of [BRIDGE + "/describe", BRIDGE + "/mutate", BRIDGE + "/test"]) {
     assert.ok(ctx._routes.has(path), path + " 未注册");
   }
+  assert.ok(ctx._routes.has(BRIDGE + "/refresh"), "刷新应用/账号列表路由已注册");
 }
 
 // 36) describe：回当前配置 + 通道状态 + 计数，前端一张卡全渲染得出来
 {
   const im = fakeFeishu();
   const ctx = makeCtx({ feishu: im.service });
-  apply(ctx, ctx._setConfig(binding({ statuses: { forked: false } })));
+  apply(ctx, ctx._setConfig({ rules: { statuses: { forked: false } } }));
   const { status, body } = await callBridge(ctx, BRIDGE + "/describe");
   assert.equal(status, 200);
   assert.equal(body.ok, true);
@@ -460,7 +465,69 @@ const BRIDGE = "/api/dsh-task-notify-settings";
   assert.equal(body.value.config.statuses.forked, false, "卡片读得到 statuses 开关");
   assert.equal(body.value.transport.ok, true);
   assert.equal(body.value.transport.appId, FS_APP);
+  assert.deepEqual(body.value.delivery.recipients, [], "未配置时不勾选任何收件人");
+  assert.deepEqual(body.value.delivery.profiles, []);
+  assert.deepEqual(body.value.delivery.accounts, []);
+  assert.deepEqual(body.value.delivery.accountErrors, []);
+  assert.deepEqual(body.value.delivery.unmatched, []);
   assert.equal(body.value.notified, 0);
+}
+
+// 36b) 跨应用收件人：describe 列所有应用下已登录账号，mutate 持久化，按各自应用投递
+{
+  const profiles = [
+    { name: FS_APP, appId: FS_APP, brand: "feishu", active: true, effective: true, user: "飞书用户4140HX", tokenStatus: "expired" },
+    { name: "cli_other_app", appId: "cli_other_app", brand: "feishu", active: false, effective: false, user: "另一个用户", tokenStatus: "ready" },
+  ];
+  const accounts = [
+    { appProfile: FS_APP, appLabel: "飞书用户4140HX", appId: FS_APP, userName: "飞书用户4140HX", userOpenId: "ou_9f98ab396a439451c80d7f9bf7ba8e4c", tokenStatus: "expired" },
+    { appProfile: "cli_other_app", appLabel: "另一个用户", appId: "cli_other_app", userName: "另一个用户", userOpenId: "ou_abcdef0123456789", tokenStatus: "ready" },
+  ];
+  const im = fakeFeishu({ profiles, allAccounts: { accounts, errors: [] } });
+  const ctx = makeCtx({ feishu: im.service });
+  apply(ctx, ctx._setConfig(binding({
+    deliveryApp: "",
+    deliveryUserOpenId: "",
+    deliveryUserOpenIds: [],
+    deliveryRecipients: [
+      { appProfile: "cli_other_app", userOpenId: "ou_abcdef0123456789" },
+      { appProfile: FS_APP, userOpenId: "ou_9f98ab396a439451c80d7f9bf7ba8e4c" },
+    ],
+  })));
+  const described = await callBridge(ctx, BRIDGE + "/describe");
+  assert.equal(described.body.value.delivery.selectedOpenId, "ou_abcdef0123456789");
+  assert.equal(described.body.value.delivery.profiles.length, 2, "列出本机两个 profile");
+  assert.equal(described.body.value.delivery.accounts.length, 2, "列出所有应用下已登录账号");
+  assert.deepEqual(described.body.value.delivery.unmatched, [], "两个勾选都对得上");
+  const test = await callBridge(ctx, BRIDGE + "/test", { method: "POST", body: {} });
+  assert.equal(test.body.value.sent, true);
+  assert.deepEqual(test.body.value.targets, [
+    { appProfile: "cli_other_app", userOpenId: "ou_abcdef0123456789" },
+    { appProfile: FS_APP, userOpenId: "ou_9f98ab396a439451c80d7f9bf7ba8e4c" },
+  ], "测试通知按各自应用逐个投递");
+  assert.deepEqual(im.calls.map((c) => c.options), [
+    { appProfile: "cli_other_app", userOpenId: "ou_abcdef0123456789" },
+    { appProfile: FS_APP, userOpenId: "ou_9f98ab396a439451c80d7f9bf7ba8e4c" },
+  ], "测试通知按各自应用与收件 openId 投递");
+  const mut = await callBridge(ctx, BRIDGE + "/mutate", { method: "POST", body: { ns: "task-notify", ops: [
+    { op: "set", path: ["rules", "deliveryRecipients"], value: [
+      { appProfile: FS_APP, userOpenId: "ou_9f98ab396a439451c80d7f9bf7ba8e4c" },
+      { appProfile: "cli_other_app", userOpenId: "ou_second_456789" },
+    ] },
+    { op: "set", path: ["rules", "deliveryUserOpenId"], value: "" },
+  ] } });
+  assert.deepEqual(mut.body.value.delivery.recipients, [
+    { appProfile: FS_APP, userOpenId: "ou_9f98ab396a439451c80d7f9bf7ba8e4c" },
+    { appProfile: "cli_other_app", userOpenId: "ou_second_456789" },
+  ], "mutate 持久化跨应用勾选");
+  ctx._emit("session/event", session("s-new", "/w/alpha"), turnEnd(1, { kind: "completed" }));
+  await settle();
+  assert.deepEqual(im.calls.slice(-2).map((one) => one.options), [
+    { appProfile: FS_APP, userOpenId: "ou_9f98ab396a439451c80d7f9bf7ba8e4c" },
+    { appProfile: "cli_other_app", userOpenId: "ou_second_456789" },
+  ], "真实通知扇出到两个勾选的账号");
+  const refreshed = await callBridge(ctx, BRIDGE + "/refresh", { method: "POST", body: {} });
+  assert.equal(refreshed.body.ok, true, "refresh 实时重读");
 }
 
 // 37) mutate：写完立刻生效，不用重启 —— 关掉 completed 后同一轮次不再推
@@ -507,11 +574,14 @@ const BRIDGE = "/api/dsh-task-notify-settings";
   assert.equal(ctx._mutations.length, 0, "被拒的写操作没落盘");
 }
 
-// 40) test：实发一条测试通知给本人；通道不可用要说清楚
+// 40) test：实发一条测试通知给勾选账号；未勾选不发送；通道不可用要说清楚
 {
-  const im = fakeFeishu();
+  const im = fakeFeishu({ profiles: [{ name: FS_APP, appId: FS_APP }], allAccounts: {
+    accounts: [{ appProfile: FS_APP, appLabel: FS_APP, appId: FS_APP, userName: "本人", userOpenId: "ou_ok_1111", tokenStatus: "ready" }],
+    errors: [],
+  } });
   const ctx = makeCtx({ feishu: im.service });
-  apply(ctx, ctx._setConfig(binding()));
+  apply(ctx, ctx._setConfig(binding({ deliveryRecipients: [{ appProfile: FS_APP, userOpenId: "ou_ok_1111" }] })));
   const { body } = await callBridge(ctx, BRIDGE + "/test", { method: "POST", body: {} });
   assert.equal(body.ok, true);
   assert.equal(body.value.sent, true);
@@ -519,10 +589,52 @@ const BRIDGE = "/api/dsh-task-notify-settings";
   assert.ok(im.calls[0].text.includes("测试通知"), im.calls[0].text);
 
   const down = makeCtx({ feishu: fakeFeishu({ available: false }).service });
-  apply(down, down._setConfig({ rules: {} }));
+  apply(down, down._setConfig({ rules: { deliveryRecipients: [{ appProfile: FS_APP, userOpenId: "ou_ok_1111" }] } }));
   const none = await callBridge(down, BRIDGE + "/test", { method: "POST", body: {} });
   assert.equal(none.body.value.sent, false);
   assert.equal(none.body.value.code, "feishu-unavailable");
+
+  const empty = makeCtx({ feishu: fakeFeishu().service });
+  apply(empty, empty._setConfig({ rules: {} }));
+  const noRecipient = await callBridge(empty, BRIDGE + "/test", { method: "POST", body: {} });
+  assert.equal(noRecipient.body.value.sent, false);
+  assert.equal(noRecipient.body.value.code, "no-recipients", "全不勾就不发，不回退本人");
+  assert.equal(noRecipient.body.value.sent, false, "测试按钮不真发");
+}
+
+// 40b) 同一 openId 在默认应用与具名应用各出现一次时，只投一条（W345 双发根因）
+{
+  const im = fakeFeishu();
+  const ctx = makeCtx({ feishu: im.service });
+  apply(ctx, ctx._setConfig(binding({ deliveryRecipients: [
+    { appProfile: "", userOpenId: "ou_9f98ab396a439451c80d7f9bf7ba8e4c" },
+    { appProfile: FS_APP, userOpenId: "ou_9f98ab396a439451c80d7f9bf7ba8e4c" },
+  ] })));
+  const { body } = await callBridge(ctx, BRIDGE + "/test", { method: "POST", body: {} });
+  assert.equal(body.value.sent, true);
+  assert.deepEqual(body.value.targets, [{ appProfile: "", userOpenId: "ou_9f98ab396a439451c80d7f9bf7ba8e4c" }], "同一 openId 重复勾选只发一条");
+  assert.equal(im.calls.length, 1);
+  ctx._emit("session/event", session("s-dup", "/w/alpha"), turnEnd(1, { kind: "completed" }));
+  await settle();
+  assert.equal(im.calls.length, 2, "真实通知也只发一条");
+}
+
+// 41) 多选收件：部分失败要记账并回报失败明细；全失败返回 false
+{
+  const im = fakeFeishu({ send: (n) => (n === 2 ? { sent: false, code: "user-not-found", message: "收件人不存在" } : { sent: true, messageId: "om_" + n }) });
+  const ctx = makeCtx({ feishu: im.service });
+  apply(ctx, ctx._setConfig(binding({ deliveryRecipients: [
+    { appProfile: FS_APP, userOpenId: "ou_ok_1111" },
+    { appProfile: FS_APP, userOpenId: "ou_bad_2222" },
+  ] })));
+  const test = await callBridge(ctx, BRIDGE + "/test", { method: "POST", body: {} });
+  assert.equal(test.body.value.sent, false);
+  assert.equal(test.body.value.code, "partial-send-failed");
+  assert.deepEqual(test.body.value.failed, [{ to: "ou_bad_2222", appProfile: FS_APP, code: "user-not-found", message: "收件人不存在" }]);
+  assert.equal(im.calls.length, 2, "两个勾选账号都尝试投递");
+  ctx._emit("session/event", session("s-multi", "/w/alpha"), turnEnd(1, { kind: "completed" }));
+  await settle();
+  assert.equal(im.calls.length, 4, "真实通知同样逐个扇出（失败不打断后续）");
 }
 /** 调一次状态路由并解析应答。 */
 async function readStatus(ctx, method = "GET") {
@@ -647,7 +759,7 @@ const QUESTIONS = [
 {
   const im = fakeFeishu({ available: false });
   const ctx = makeCtx({ feishu: im.service });
-  apply(ctx, ctx._setConfig({ rules: {} }));
+  apply(ctx, ctx._setConfig(binding()));
   assert.equal(ask(ctx, { agent: { session: session("s1", "E:/x/a") }, questions: QUESTIONS, turn: 1 })(), "next-returned");
   await settle();
   assert.equal(im.calls.length, 0);

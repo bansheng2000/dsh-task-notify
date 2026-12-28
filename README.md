@@ -1,6 +1,6 @@
 # dsh-task-notify
 
-DSH（DeepSeek Harness）任务通知插件：会话跑完 / 失败 / 取消 / 要你选择时，通过飞书 bot 推一条消息到**你本人的私聊**；打开着 DSH Web 页面时还会弹桌面提醒。旧 DSH-IM 多目标、收件目标、按工作区换目标配置已删除，现在只有这一条投递路径。
+DSH（DeepSeek Harness）任务通知插件：会话跑完 / 失败 / 取消 / 要你选择时，通过飞书 bot 推消息给**设置卡片里勾选的已登录收件账号**（可跨应用多选，同一账号只发一条；全不勾则不发）；打开着 DSH Web 页面时还会弹桌面提醒。旧 DSH-IM 多目标配置已删除。
 
 ## 功能
 
@@ -53,13 +53,14 @@ DSH 自带的 pnpm 需要 `$env:ELECTRON_RUN_AS_NODE = "1"` 再调内置的 `pnp
 | `fields.title/workspace/reason/brief/sessionId/time` | 前四项含 `brief` 开，后两项关 | 正文带哪些字段 |
 | `desktopNotice` / `nativeToast` / `noticeSticky` / `titleBadge` | 全 `true` | 桌面气泡、宿主原生 Toast、气泡常驻、标签页未读 |
 | `sound` / `soundUrl` | `beep` / `""` | 提示音及自定义音源地址 |
+| `deliveryRecipients` | `[]` | 收件账号 `{appProfile, userOpenId}` 列表；在设置卡片勾选，空 = 不发送，不回退本人 |
 
 排障看 `GET /_task-notify/status`（计数、最近一条、账本路径）与 `~/.dsh/task-notify/ledger.jsonl`（只记结构化字段，不含正文；路径可用 `TASK_NOTIFY_LEDGER` 改）。
 
 ## 依赖
 
 - **`lark-cli`**（飞书官方 CLI，随 DSH 的 `@deepseek-ai/dsh-feishu` 一起提供）：查找顺序为 `TASK_NOTIFY_LARK_CLI` 环境变量 → `PATH` 上的 `lark-cli` → `<home>/.dsh/profiles/desktop/node_modules/@larksuite/cli/bin/lark-cli.exe`。
-- **飞书应用凭据**：本插件不保存任何密钥。按 DSH 飞书插件 / `lark-cli auth` 的流程授权一次；用 `lark-cli auth status` 与 `lark-cli whoami --as bot` 确认 bot 身份 `ready`（`whoami --as user` 返回的 `onBehalfOf.openId` 就是收件人，所以不需要在插件里填任何 id）。
+- **飞书应用凭据**：本插件不保存任何密钥。按 DSH 飞书插件 / `lark-cli auth` 的流程授权一次；用 `lark-cli auth status` 与 `lark-cli whoami --as bot` 确认 bot 身份 `ready`，并在设置卡片里勾选要收通知的已登录账号（`userOpenId`）。
 - 其余环境变量（仅排障用）：`TASK_NOTIFY_FLOATISLE_LOG`、`TASK_NOTIFY_JUMP_PUSH`、`TASK_NOTIFY_NO_NATIVE` 等，留空即默认。
 
 ## 通知长什么样
